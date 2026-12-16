@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <cache-path
+        name="auto_pp_uploads"
+        path="auto_pp_uploads/" />
+    <cache-path
+        name="app_updates"
+        path="updates/" />
+    <cache-path
+        name="cache_root"
+        path="." />
+</paths>
