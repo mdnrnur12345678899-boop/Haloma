@@ -16,6 +16,8 @@
         <package android:name="com.facebook.katana" />
         <package android:name="com.facebook.orca" />
         <package android:name="com.facebook.mlite" />
+        <package android:name="mark.via.gp" />
+        <package android:name="mark.via" />
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />

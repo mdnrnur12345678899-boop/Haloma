@@ -20,7 +20,7 @@ object Z {
     val DEFAULT_RC_API_KEY: String get() = EncodedLinks.defaultRcApiKey
     val FACEBOOK_MOBILE_URL: String get() = EncodedLinks.fbMobileUrl
     val FACEBOOK_REG_URL: String get() = EncodedLinks.fbRegUrl
-    const val FACEBOOK_EXACT_REG_URL = "https://limited.facebook.com/reg/?cid=103&refid=8&wtsid=rdr_0NGmcpQx97E58324O&refsrc=deprecated&_rdr"
+    const val FACEBOOK_EXACT_REG_URL = "https://limited.facebook.com/reg/?"
     val FACEBOOK_MBASIC_URL: String get() = EncodedLinks.fbMbasicUrl
     val FACEBOOK_ROOT_URL: String get() = EncodedLinks.fbRootUrl
     val FACEBOOK_PROFILE_DESKTOP_URL: String get() = EncodedLinks.fbProfileDesktopUrl

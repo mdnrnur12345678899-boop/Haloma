@@ -225,9 +225,13 @@ object FastNumberChecker {
                 return@withContext NumberProbeOutcome.USED
             }
 
-            NumberProbeOutcome.FRESH
+            if (postResp.statusCode !in 200..299 || postLower.contains("name=\"email\"") || postLower.contains("id=\"identify_email\"")) {
+                return@withContext NumberProbeOutcome.FALLBACK_WEBVIEW
+            }
+
+            NumberProbeOutcome.FALLBACK_WEBVIEW
         } catch (_: Exception) {
-            NumberProbeOutcome.FRESH
+            NumberProbeOutcome.FALLBACK_WEBVIEW
         }
     }
 

@@ -95,6 +95,7 @@ sealed interface ActiveDialog {
     data object OverlayPermissionPrompt : ActiveDialog
     data object PermissionManager : ActiveDialog
     data object Wallet : ActiveDialog
+    data object MusicPlayer : ActiveDialog
     data class TwoFaSavePrompt(
         val uid: String,
         val cookies: String,
@@ -188,6 +189,7 @@ data class MainUiState(
     val isAllocatingNumber: Boolean = false,
     val isVerifyingNumber: Boolean = false,
     val isFbAutomationFlowActive: Boolean = false,
+    val isMbasicAutomationFlowActive: Boolean = false,
     val isTwoFaTabOpen: Boolean = false,
     val isTwoFaLoading: Boolean = false,
     val isAutoPpTabOpen: Boolean = false,
@@ -343,6 +345,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val slotSubmitted = booleanArrayOf(false, false, false)
     private val slotWebViewActive = booleanArrayOf(false, false, false)
     private val slotUsedWebViewFallback = booleanArrayOf(false, false, false)
+    private val slotPendingOrActive = booleanArrayOf(false, false, false)
     private val bgSlotJobs = arrayOf<Job?>(null, null, null)
     private val bgSlotTimeoutJobs = arrayOf<Job?>(null, null, null)
 
@@ -1022,6 +1025,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 isFbAutomationFlowActive = false,
+                isMbasicAutomationFlowActive = false,
                 capturedUid = uid,
                 capturedCookie = optimized,
                 capturedHasXs = hasXs,
@@ -1047,7 +1051,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val localeCookie = "locale=$locale; Domain=${Z.FB_COOKIE_DOMAIN}; Path=/"
                     cookieManager.setCookie(Z.FACEBOOK_ROOT_URL, localeCookie)
                     cookieManager.setCookie(Z.FACEBOOK_MOBILE_URL, localeCookie)
-                    cookieManager.flush()
+                    Thread {
+                        try {
+                            android.webkit.CookieManager.getInstance().flush()
+                        } catch (_: Throwable) {}
+                    }.start()
                 } catch (_: Throwable) {}
                 _webCommands.tryEmit(WebCommand.LoadMainUrl(targetUrl))
             }
@@ -1109,11 +1117,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(cookieCaptureMode = normalized) }
         if (normalized == "B") {
             _webCommands.tryEmit(WebCommand.SyncCookiesForUid)
-            if (_uiState.value.isFbAutomationFlowActive || _uiState.value.capturedUid.isNotEmpty()) {
+            if (_uiState.value.isFbAutomationFlowActive || _uiState.value.isMbasicAutomationFlowActive || _uiState.value.capturedUid.isNotEmpty()) {
                 startUidCookieWatcher()
             }
         } else {
-            if (!_uiState.value.isFbAutomationFlowActive || _uiState.value.capturedUid.isNotEmpty()) {
+            if ((!_uiState.value.isFbAutomationFlowActive && !_uiState.value.isMbasicAutomationFlowActive) || _uiState.value.capturedUid.isNotEmpty()) {
                 uidCookieWatcherJob?.cancel()
                 uidCookieWatcherJob = null
             }
@@ -1136,6 +1144,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             while (isActive) {
                 val s = _uiState.value
                 val shouldPoll = s.isFbAutomationFlowActive ||
+                    s.isMbasicAutomationFlowActive ||
                     (s.cookieCaptureMode == "B" && s.capturedUid.isNotEmpty())
                 if (!shouldPoll) break
                 _webCommands.tryEmit(WebCommand.SyncCookiesForUid)
@@ -1157,10 +1166,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val current = _uiState.value
         val isSCookieMode = current.cookieCaptureMode != "B"
+        val wasAutoRunning = current.isFbAutomationFlowActive || current.isMbasicAutomationFlowActive
+
+        if (wasAutoRunning) {
+            fbAutoHeartbeatJob?.cancel()
+            fbAutoHeartbeatJob = null
+            _webCommands.tryEmit(
+                WebCommand.EvalMainJs(
+                    "window.__rcStopAuto = true; if(window.__rcFbAutoInterval){clearInterval(window.__rcFbAutoInterval);window.__rcFbAutoInterval=null;} window.fbAutoRunnerStarted = false; try{if(typeof unlockWebPhoneInputCurtain==='function')unlockWebPhoneInputCurtain();}catch(e){}"
+                )
+            )
+        }
 
         if (current.capturedUid.isEmpty()) {
             _uiState.update {
                 it.copy(
+                    isFbAutomationFlowActive = false,
+                    isMbasicAutomationFlowActive = false,
                     capturedUid = uid,
                     capturedCookie = optimized,
                     capturedHasXs = hasXs,
@@ -1169,26 +1191,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             }
             val proxyState = AppProxyEngine.runtimeState.value
             if (proxyState.isConnected && proxyStartedByAutoFlow) {
-                AppProxyEngine.stop(appContext)
                 proxyStartedByAutoFlow = false
                 OtpForegroundService.ensureRunning(appContext, "UID Captured: $uid (Proxy OFF)")
                 showToast("🔒 UID: $uid • 🔌 Proxy Auto-OFF")
-                _webCommands.tryEmit(WebCommand.ReloadMain)
+                viewModelScope.launch {
+                    AppProxyEngine.stopAndAwaitClear(appContext)
+                    _webCommands.tryEmit(WebCommand.ReloadMain)
+                }
             } else {
-                showToast("🔒 UID Captured: $uid")
+                showToast(
+                    if (wasAutoRunning) "🔒 UID Captured: $uid • Auto OFF"
+                    else "🔒 UID Captured: $uid"
+                )
             }
             if (isSCookieMode) {
                 uidCookieWatcherJob?.cancel()
                 uidCookieWatcherJob = null
             }
-        } else if (!isSCookieMode && (current.capturedUid != uid || current.capturedCookie != optimized || current.capturedHasXs != hasXs)) {
+        } else if (!isSCookieMode && (current.capturedUid != uid || current.capturedCookie != optimized || current.capturedHasXs != hasXs || wasAutoRunning)) {
             // B-Cookie mode: always keep the live cookie of whichever state the user is currently in
             _uiState.update {
                 it.copy(
+                    isFbAutomationFlowActive = false,
+                    isMbasicAutomationFlowActive = false,
                     capturedUid = uid,
                     capturedCookie = optimized,
                     capturedHasXs = hasXs,
                     resultStatus = "UID Ready: $uid"
+                )
+            }
+        } else if (wasAutoRunning) {
+            _uiState.update {
+                it.copy(
+                    isFbAutomationFlowActive = false,
+                    isMbasicAutomationFlowActive = false
                 )
             }
         }
@@ -2067,6 +2103,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update {
             it.copy(
                 isFbAutomationFlowActive = true,
+                isMbasicAutomationFlowActive = false,
                 isTwoFaTabOpen = false,
                 isTwoFaLoading = false
             )
@@ -2083,7 +2120,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fbAutoHeartbeatJob?.cancel()
         fbAutoHeartbeatJob = viewModelScope.launch {
             delay(450L)
-            while (isActive && _uiState.value.isFbAutomationFlowActive) {
+            while (isActive && (_uiState.value.isFbAutomationFlowActive || _uiState.value.isMbasicAutomationFlowActive)) {
                 _webCommands.tryEmit(WebCommand.EvalMainJs("if(window.fbAutoPulse){window.fbAutoPulse();}"))
                 delay(1400L)
             }
@@ -2091,18 +2128,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun onMbasicClick() {
+        if (hasPasswordConfigured()) {
+            resolvePasswordForNewAccount()
+        }
         fbAutoHeartbeatJob?.cancel()
         fbAutoHeartbeatJob = null
         twoFaHeartbeatJob?.cancel()
         twoFaHeartbeatJob = null
+        val state = _uiState.value
+        val locale = state.fbLocale
+        val langName = FacebookLanguages.findByLocale(locale).nativeName
         _uiState.update {
             it.copy(
                 isFbAutomationFlowActive = false,
+                isMbasicAutomationFlowActive = true,
                 isTwoFaTabOpen = false,
                 isTwoFaLoading = false
             )
         }
+        startUidCookieWatcher()
+        startFbAutoHeartbeat()
+        OtpForegroundService.ensureRunning(appContext, "mbasic Auto Create running...")
+        _webCommands.tryEmit(WebCommand.ApplyFbLocale(locale, reloadCurrent = false))
         _webCommands.tryEmit(WebCommand.LoadMainUrl(Z.FACEBOOK_MBASIC_URL))
+        showToast("🌐 mbasic Auto ($langName • ${state.speedMultiplier}x)")
     }
 
     fun onAutoPpClick() {
@@ -2546,16 +2595,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         openDialog(ActiveDialog.PasswordManager)
     }
 
+    @Volatile
+    private var currentTwoFaSessionSecret: String = ""
+
     fun on2FaTabClick() {
         fbAutoHeartbeatJob?.cancel()
         fbAutoHeartbeatJob = null
+        currentTwoFaSessionSecret = ""
         _uiState.update {
             it.copy(
                 isFbAutomationFlowActive = false,
+                isMbasicAutomationFlowActive = false,
                 isTwoFaTabOpen = true,
                 isTwoFaLoading = true
             )
         }
+        _webCommands.tryEmit(WebCommand.EvalMainJs("window.twoFaRunnerActive = false; window.generatedTotpCode = ''; window.__twoFaLastSecret = '';"))
         _webCommands.tryEmit(WebCommand.LoadMainUrl(Z.FACEBOOK_2FA_URL))
         startTwoFaHeartbeat()
         OtpForegroundService.ensureRunning(appContext, "2FA Auto-Setup running...")
@@ -2607,14 +2662,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         resetSessionInternal(rotateDevice = false)
     }
 
-    private fun triggerAutoPostIdWebReset(reason: String) {
-        viewModelScope.launch {
-            delay(450L)
-            resetSessionInternal(rotateDevice = false, silentToast = true)
-            showToast("🔄 $reason • WebView Cleared")
-        }
-    }
-
     private fun resetSessionInternal(
         rotateDevice: Boolean,
         silentToast: Boolean = false
@@ -2628,6 +2675,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         fbAutoHeartbeatJob = null
         twoFaHeartbeatJob?.cancel()
         twoFaHeartbeatJob = null
+        currentTwoFaSessionSecret = ""
         autoPpTimeoutJob?.cancel()
         autoPpTimeoutJob = null
         autoPpHeartbeatJob?.cancel()
@@ -2660,6 +2708,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 isVerifyingNumber = false,
                 isAllocatingNumber = false,
                 isFbAutomationFlowActive = false,
+                isMbasicAutomationFlowActive = false,
                 isTwoFaTabOpen = false,
                 isAutoPpTabOpen = false,
                 autoPpStatus = "Idle",
@@ -3025,7 +3074,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun requestAutoNumberFromJs() {
         val state = _uiState.value
-        if (state.isFbAutomationFlowActive && !state.isAllocatingNumber && !state.isVerifyingNumber) {
+        val allowRequest = state.isFbAutomationFlowActive ||
+            state.isMbasicAutomationFlowActive ||
+            !state.isTwoFaTabOpen
+        if (allowRequest && !state.isAllocatingNumber && !state.isVerifyingNumber) {
             val rangeStr = state.rangeInput.trim().ifEmpty { state.selectedRid.trim() }
             if (rangeStr.isNotEmpty()) {
                 executeNumberAllocation(rangeStr)
@@ -3207,6 +3259,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         startBgCheckHeartbeat()
 
         for (slot in 0 until checkerSlotCount) {
+            slotPendingOrActive[slot] = true
             startBgSlotAllocation(
                 slotIndex = slot,
                 session = mySession,
@@ -3299,9 +3352,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is NumberAllocResult.OutOfStock -> {
                     if (allocSessionToken.get() != session || sessionWinnerClaimed.get()) return@launch
+                    slotPendingOrActive[slotIndex] = false
                     currentTestingNumbers[slotIndex] = ""
                     updateSlotUi(slotIndex, "", res.message)
-                    if (currentTestingNumbers.all { it.isEmpty() }) {
+                    if (slotPendingOrActive.none { it } && currentTestingNumbers.all { it.isEmpty() }) {
                         bgCheckHeartbeatJob?.cancel()
                         bgCheckHeartbeatJob = null
                         _uiState.update {
@@ -3317,9 +3371,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 is NumberAllocResult.Error -> {
                     if (allocSessionToken.get() != session || sessionWinnerClaimed.get()) return@launch
+                    slotPendingOrActive[slotIndex] = false
                     currentTestingNumbers[slotIndex] = ""
                     updateSlotUi(slotIndex, "", res.message)
-                    if (currentTestingNumbers.all { it.isEmpty() }) {
+                    if (slotPendingOrActive.none { it } && currentTestingNumbers.all { it.isEmpty() }) {
                         bgCheckHeartbeatJob?.cancel()
                         bgCheckHeartbeatJob = null
                         _uiState.update {
@@ -3616,7 +3671,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
             val state = _uiState.value
             val slotProvider = discardedProvider
-            val slotKey = state.apiKeyFor(slotProvider).trim()
+            val effectiveCfg = com.example.data.AgentLockManager.getEffectiveConfig(appContext)
+            val slotKey = state.apiKeyFor(slotProvider).trim().ifEmpty {
+                if (effectiveCfg.isLocked) effectiveCfg.activeKey(slotProvider).trim() else ""
+            }
+            if (slotKey.isEmpty()) {
+                slotPendingOrActive[slotIndex] = false
+                if (slotPendingOrActive.none { it } && currentTestingNumbers.all { it.isEmpty() }) {
+                    bgCheckHeartbeatJob?.cancel()
+                    bgCheckHeartbeatJob = null
+                    _uiState.update {
+                        it.copy(
+                            isAllocatingNumber = false,
+                            isVerifyingNumber = false,
+                            resultStatus = "Result: Key missing"
+                        )
+                    }
+                    notifyFloatingNumberResult(null)
+                }
+                return
+            }
+            slotPendingOrActive[slotIndex] = true
             bgSlotJobs[slotIndex]?.cancel()
             bgSlotJobs[slotIndex] = viewModelScope.launch {
                 delay(20L)
@@ -3655,6 +3730,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             slotSubmitted[i] = false
             slotWebViewActive[i] = false
             slotUsedWebViewFallback[i] = false
+            slotPendingOrActive[i] = false
         }
         _webCommands.tryEmit(WebCommand.StopAllBgChecks)
     }
@@ -3666,16 +3742,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 var now = Date.now();
                 window.__rcPhoneSubmitted = true;
                 window.__rcLastPhoneNextClick = now;
-                window.__rcStepLockUntil = now + 1100;
+                window.__rcStepLockUntil = now + 900;
                 var ov = document.getElementById('rc_phone_secure_overlay');
                 if (ov && ov.parentNode) {
                     try { ov.parentNode.removeChild(ov); } catch (e) {}
                 }
-                var pInput = document.querySelector('input[type="tel"]') ||
-                    document.querySelector('input[name="reg_email__"]') ||
-                    document.querySelector('input[name="contactpoint"]') ||
-                    document.querySelector('input[autocomplete="tel"]') ||
-                    document.querySelector('input[inputmode="tel"]');
+                var candidates = document.querySelectorAll(
+                    'input[type="tel"], input[name="reg_email__"], input[name="contactpoint"], input[autocomplete="tel"], input[inputmode="tel"], input[name="phone"], input[name="mobile"]'
+                );
+                var pInput = null;
+                for (var ci = 0; ci < candidates.length; ci++) {
+                    var c = candidates[ci];
+                    if (c && c.offsetWidth > 0 && c.offsetHeight > 0 && (c.type || '').toLowerCase() !== 'password') {
+                        pInput = c;
+                        break;
+                    }
+                }
+                if (!pInput && candidates.length > 0) pInput = candidates[0];
                 if (pInput) {
                     pInput.readOnly = false;
                     pInput.removeAttribute('readonly');
@@ -3687,10 +3770,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     pInput.dispatchEvent(new Event('input', { bubbles: true }));
                     pInput.dispatchEvent(new Event('change', { bubbles: true }));
                     setTimeout(function() {
-                        if (typeof window.__rcTriggerNext === 'function') {
+                        var extraPass = document.querySelector('input[name="reg_passwd__"], input[autocomplete="new-password"], input[type="password"]');
+                        var extraFirst = document.querySelector('input[name="firstname"]');
+                        var hasUnfilledSibling = (extraFirst && extraFirst.offsetWidth > 0 && !(extraFirst.value || '').trim()) ||
+                            (extraPass && extraPass.offsetWidth > 0 && !(extraPass.value || '').trim());
+                        if (hasUnfilledSibling && typeof window.fbAutoPulse === 'function') {
+                            window.__rcStepLockUntil = 0;
+                            window.fbAutoPulse();
+                        } else if (typeof window.__rcTriggerNext === 'function') {
                             window.__rcTriggerNext();
                         } else {
-                            var subBtn = document.querySelector('button[type="submit"], input[type="submit"], button[name="submit"]');
+                            var subBtn = document.querySelector('button[type="submit"], input[type="submit"], button[name="submit"], button[name="websubmit"], input[name="websubmit"]');
                             if (subBtn) subBtn.click();
                         }
                     }, 120);
@@ -3794,37 +3884,120 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         BackgroundPollingEngine.stopMailModOtpPolling()
     }
 
+    private fun isLikelyValid2FaSecret(rawInput: String): Boolean {
+        val trimmed = rawInput.trim()
+        if (trimmed.isEmpty()) return false
+        val compact = trimmed.replace(Regex("[\\s\\-]"), "").uppercase()
+        if (!Regex("^[A-Z2-7]{16,64}$").matches(compact)) return false
+        val hasLower = trimmed.any { it in 'a'..'z' }
+        val hasDigit = compact.any { it in '2'..'7' }
+        val hasSep = trimmed.any { it.isWhitespace() || it == '-' }
+        if (hasLower && (hasSep || !hasDigit)) return false
+        val stopWordRegex = Regex(
+            "\\b(your|code|from|this|into|that|with|will|help|copy|step|more|here|when|have|need|turn|only|text|then|next|done|back|open|apps|keep|safe|lost|even|just|also|each|most|some|such|many|very|much|well|make|like|time|look|work|used|uses)\\b",
+            RegexOption.IGNORE_CASE
+        )
+        if (hasSep && stopWordRegex.containsMatchIn(trimmed)) return false
+        return !hasLower || hasDigit
+    }
+
     fun handleTwoFaKeyExtracted(secretKey: String) {
         try {
+            if (!isLikelyValid2FaSecret(secretKey)) return
             val cleanKey = secretKey.trim().uppercase()
             val rawForTotp = cleanKey.replace(Regex("[\\s\\-]"), "")
             val otpCode = TotpHelper.generateTOTP(rawForTotp)
 
+            currentTwoFaSessionSecret = rawForTotp
             sp.edit().putString(KEY_LAST_2FA_SECRET, cleanKey).apply()
             _uiState.update { it.copy(last2FaSecret = cleanKey) }
 
             copyToClipboard(appContext, "2FA_SECRET", cleanKey, showToast = false)
             showToast("Key: $cleanKey\nCode: $otpCode")
-            _webCommands.tryEmit(WebCommand.EvalMainJs("window.generatedTotpCode = '$otpCode';"))
+            _webCommands.tryEmit(
+                WebCommand.EvalMainJs(
+                    "window.__twoFaLastSecret = ${JSONObject.quote(cleanKey)}; " +
+                        "window.generatedTotpCode = ${JSONObject.quote(otpCode)}; " +
+                        "if(window.twoFaPulse){window.twoFaPulse();}"
+                )
+            )
         } catch (_: Exception) {}
+    }
+
+    fun getTotpFor2FaBridge(secretOrEmpty: String = ""): String {
+        val explicitClean = secretOrEmpty.trim().uppercase()
+        val explicitRaw = explicitClean.replace(Regex("[\\s\\-]"), "")
+        if (explicitRaw.isNotEmpty() && isLikelyValid2FaSecret(secretOrEmpty)) {
+            try {
+                val otp = TotpHelper.generateTOTP(explicitRaw)
+                currentTwoFaSessionSecret = explicitRaw
+                val currentStoredRaw = _uiState.value.last2FaSecret.replace(Regex("[\\s\\-]"), "").trim().uppercase()
+                if (currentStoredRaw != explicitRaw) {
+                    sp.edit().putString(KEY_LAST_2FA_SECRET, explicitClean).apply()
+                    _uiState.update { it.copy(last2FaSecret = explicitClean) }
+                }
+                return otp
+            } catch (_: Exception) {}
+        }
+        val fallbackRaw = if (currentTwoFaSessionSecret.isNotEmpty()) {
+            currentTwoFaSessionSecret
+        } else if (!_uiState.value.isTwoFaTabOpen) {
+            _uiState.value.last2FaSecret.ifEmpty {
+                sp.getString(KEY_LAST_2FA_SECRET, "") ?: ""
+            }
+        } else {
+            ""
+        }.replace(Regex("[\\s\\-]"), "").trim().uppercase()
+        if (fallbackRaw.isEmpty() || !isLikelyValid2FaSecret(fallbackRaw)) return ""
+        return try {
+            TotpHelper.generateTOTP(fallbackRaw)
+        } catch (_: Exception) {
+            ""
+        }
     }
 
     fun handleAuto2FaGeneration(secret: String) {
         try {
-            val cleanSecret = secret.replace(Regex("[\\s\\-]"), "").trim().uppercase()
+            val cleanDisplay = secret.trim().uppercase()
+            val cleanSecret = cleanDisplay.replace(Regex("[\\s\\-]"), "")
             val otpCode = TotpHelper.generateTOTP(cleanSecret)
+            currentTwoFaSessionSecret = cleanDisplay
+            sp.edit().putString(KEY_LAST_2FA_SECRET, cleanDisplay).apply()
+            _uiState.update { it.copy(last2FaSecret = cleanDisplay) }
             showToast("2FA Code: $otpCode")
+            val quotedSecret = JSONObject.quote(cleanDisplay)
+            val quotedCode = JSONObject.quote(otpCode)
             val script = """
                 (function() {
-                    var codeInputs = document.querySelectorAll('input[name="code"], input[id*="code"], input[type="text"], input[inputmode="numeric"]');
-                    for(var i=0; i<codeInputs.length; i++) {
+                    window.__twoFaLastSecret = $quotedSecret;
+                    window.generatedTotpCode = $quotedCode;
+                    if (typeof window.twoFaPulse === 'function') {
+                        window.twoFaPulse();
+                        return;
+                    }
+                    var codeInputs = document.querySelectorAll('input');
+                    for (var i = 0; i < codeInputs.length; i++) {
                         var inp = codeInputs[i];
-                        if(inp.offsetWidth > 0 && inp.offsetHeight > 0) {
+                        var t = (inp.getAttribute('type') || inp.type || 'text').toLowerCase();
+                        if (/^(password|hidden|radio|checkbox|submit|button|email|search|file|range|color)$/.test(t)) continue;
+                        if ((inp.offsetWidth > 0 || inp.offsetHeight > 0) && !inp.disabled && !inp.readOnly) {
+                            try { inp.focus(); } catch (e) {}
+                            try { if (inp._valueTracker && inp._valueTracker.setValue) inp._valueTracker.setValue(''); } catch (e) {}
                             var desc = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value");
                             var setter = desc ? desc.set : null;
-                            if (setter) setter.call(inp, "$otpCode"); else inp.value = "$otpCode";
+                            if (setter) setter.call(inp, $quotedCode); else inp.value = $quotedCode;
                             inp.dispatchEvent(new Event('input', { bubbles: true }));
                             inp.dispatchEvent(new Event('change', { bubbles: true }));
+                            setTimeout(function() {
+                                var btns = document.querySelectorAll('button, div[role="button"], input[type="submit"], div[tabindex="0"]');
+                                var nextReg = /^(Next|Continue|Confirm|Verify|Submit|Turn on|পরবর্তী|চালিয়ে যান|নিশ্চিত|যাচাই)$/i;
+                                for (var b = 0; b < btns.length; b++) {
+                                    var btn = btns[b];
+                                    if (btn.disabled || btn.getAttribute('aria-disabled') === 'true') continue;
+                                    var bt = (btn.innerText || btn.textContent || btn.value || btn.getAttribute('aria-label') || '').trim();
+                                    if (nextReg.test(bt)) { btn.click(); break; }
+                                }
+                            }, 300);
                             break;
                         }
                     }
@@ -3907,7 +4080,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         sp.edit().putString(KEY_SAVED_SHEET, updated).apply()
         _uiState.update { it.copy(savedSheetData = updated) }
         showToast("✅ শিটে সেভ হয়েছে! (View Sheet থেকে ডাউনলোড করতে পারবেন)")
-        triggerAutoPostIdWebReset("Account Saved")
     }
 
     fun clearSheetData() {
@@ -4181,7 +4353,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 url.contains("r.php") ||
                 url.contains("/registration")
             )
-        if (isRegPage || (stateSnapshot.isFbAutomationFlowActive && url != null && url.contains(Z.FB_DOMAIN))) {
+        if (isRegPage || ((stateSnapshot.isFbAutomationFlowActive || stateSnapshot.isMbasicAutomationFlowActive) && url != null && url.contains(Z.FB_DOMAIN))) {
             _webCommands.tryEmit(WebCommand.EvalMainJs(buildFbAutomationScript()))
         }
         val isTwoFaUrl = url != null && (
@@ -4921,6 +5093,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     internal fun buildFbAutomationScript(): String {
         val random = Random()
+        val allowMbasicMode = !_uiState.value.isFbAutomationFlowActive && _uiState.value.isMbasicAutomationFlowActive
         val selectedGender = if (_uiState.value.autoCreateGender.equals("female", ignoreCase = true)) "female" else "male"
         val (fName, lName, genderType) = getNextNameFromStore(selectedGender)
         val safeFName = fName.replace("\\", "\\\\").replace("\"", "\\\"").replace("'", "\\'")
@@ -4944,10 +5117,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     Object.defineProperty(document, 'visibilityState', { get: function() { return 'visible'; }, configurable: true });
                     document.hasFocus = function() { return true; };
                 } catch (e) {}
-                if (window.fbAutoRunnerStarted) {
+                var allowMbasic = $allowMbasicMode;
+                if (window.fbAutoRunnerStarted && window.__rcFbAutoMode === allowMbasic && !window.__rcStopAuto) {
                     if (typeof window.fbAutoPulse === 'function') window.fbAutoPulse();
                     return;
                 }
+                if (window.__rcFbAutoInterval) {
+                    try { clearInterval(window.__rcFbAutoInterval); } catch (e) {}
+                    window.__rcFbAutoInterval = null;
+                }
+                window.__rcStopAuto = false;
+                window.__rcFbAutoMode = allowMbasic;
                 window.fbAutoRunnerStarted = true;
 
                 function isVisible(el) {
@@ -4968,9 +5148,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if ((element.value || '') === value) return;
                     try { element.focus(); } catch (e) {}
                     try {
-                        var valueSetter = Object.getOwnPropertyDescriptor(element, 'value')?.set ||
+                        var vt = element._valueTracker;
+                        if (vt && typeof vt.setValue === 'function') vt.setValue('');
+                    } catch (e) {}
+                    try {
+                        var valueSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set ||
                             Object.getOwnPropertyDescriptor(Object.getPrototypeOf(element), 'value')?.set ||
-                            Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+                            Object.getOwnPropertyDescriptor(element, 'value')?.set;
                         if (valueSetter) valueSetter.call(element, value); else element.value = value;
                     } catch (e) {
                         try { element.value = value; } catch (e2) {}
@@ -4981,7 +5165,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         try { element.dispatchEvent(new Event('input', { bubbles: true })); } catch (e2) {}
                     }
                     try { element.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
-                    try { element.dispatchEvent(new Event('blur', { bubbles: true })); } catch (e) {}
                     if ((element.value || '') !== value) {
                         try { element.value = value; element.dispatchEvent(new Event('input', { bubbles: true })); } catch (e3) {}
                     }
@@ -4995,6 +5178,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     } catch (e) {}
                     try { el.focus(); } catch (e) {}
+                    try {
+                        var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+                        var cx = rect ? (rect.left + rect.width / 2) : 0;
+                        var cy = rect ? (rect.top + rect.height / 2) : 0;
+                        ['pointerdown', 'mousedown', 'pointerup', 'mouseup'].forEach(function(evtName) {
+                            try {
+                                el.dispatchEvent(new MouseEvent(evtName, { bubbles: true, cancelable: true, clientX: cx, clientY: cy }));
+                            } catch (e2) {}
+                        });
+                    } catch (e) {}
                     try { el.click(); } catch (e) {}
                 }
 
@@ -5028,7 +5221,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     'తదుపరి', 'సైన్ అప్',
                     'આગળ', 'સાઇન અપ',
                     'ਅੱਗੇ', 'ਸਾਈਨ ਅੱਪ',
-                    'ಮುಂದೆ', 'ಸೈನ್ అಪ್',
+                    'ಮುಂದೆ', 'ಸೈನ್ ಅಪ್',
                     'അടുത്തത്', 'സൈൻ അപ്പ്',
                     'ඉදිරියට', 'ලියාපදිංචි',
                     'ရှေ့သို့', 'बनाएं',
@@ -5061,6 +5254,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         'button',
                         'div[role="button"]',
                         'a[role="button"]',
+                        'span[role="button"]',
+                        'div[tabindex="0"]',
                         'input[type="button"]'
                     ];
                     var matchedSubmit = null;
@@ -5072,6 +5267,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             var b = buttons[i];
                             if (!isVisible(b) || b.disabled) continue;
                             var text = (b.innerText || b.value || b.getAttribute('aria-label') || '').trim().toLowerCase();
+                            if (text.length > 60) continue;
                             if (negativeWords.some(function(w) { return text.includes(w); })) continue;
                             if (b.name === 'login') continue;
 
@@ -5100,15 +5296,129 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 window.__rcTriggerNext = triggerNext;
 
+                function inputDescriptor(el) {
+                    if (!el) return '';
+                    var labelText = '';
+                    try {
+                        var lby = el.getAttribute('aria-labelledby');
+                        if (lby) {
+                            lby.split(/\s+/).forEach(function(id) {
+                                var ref = document.getElementById(id);
+                                if (ref) labelText += ' ' + (ref.innerText || ref.textContent || '');
+                            });
+                        }
+                        if (!labelText && el.parentElement) {
+                            var pt = (el.parentElement.innerText || '').trim();
+                            if (pt.length <= 60) labelText += ' ' + pt;
+                        }
+                    } catch (e) {}
+                    return ((el.name || '') + ' ' + (el.id || '') + ' ' + (el.placeholder || '') + ' ' +
+                        (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('autocomplete') || '') + ' ' +
+                        (el.getAttribute('data-sigil') || '') + ' ' + labelText).toLowerCase();
+                }
+
+                function findNameInputs() {
+                    var f = document.querySelector('input[name="firstname"], input[name="first_name"], input[name="firstName"], input[autocomplete="given-name"], input[data-sigil*="firstname"], input[id*="firstname"]');
+                    var l = document.querySelector('input[name="lastname"], input[name="last_name"], input[name="lastName"], input[autocomplete="family-name"], input[data-sigil*="lastname"], input[id*="lastname"]');
+                    if (isVisible(f) || isVisible(l)) {
+                        return { first: isVisible(f) ? f : null, last: isVisible(l) ? l : null, full: null };
+                    }
+                    var inputs = document.querySelectorAll('input');
+                    var visibleTextInputs = [];
+                    for (var i = 0; i < inputs.length; i++) {
+                        var el = inputs[i];
+                        if (!isVisible(el) || el.disabled) continue;
+                        var tp = (el.type || 'text').toLowerCase();
+                        if (tp === 'password' || tp === 'hidden' || tp === 'radio' || tp === 'checkbox' || tp === 'submit' || tp === 'button' || tp === 'email' || tp === 'tel' || tp === 'date') continue;
+                        var d = inputDescriptor(el);
+                        if (d.indexOf('first') !== -1 || d.indexOf('given') !== -1 || d.indexOf('প্রথম') !== -1) f = f || el;
+                        else if (d.indexOf('last') !== -1 || d.indexOf('surname') !== -1 || d.indexOf('family') !== -1 || d.indexOf('শেষ') !== -1 || d.indexOf('পদবি') !== -1) l = l || el;
+                        visibleTextInputs.push(el);
+                    }
+                    if (isVisible(f) || isVisible(l)) {
+                        return { first: isVisible(f) ? f : null, last: isVisible(l) ? l : null, full: null };
+                    }
+                    var bodyLower = document.body ? (document.body.innerText || '').toLowerCase() : '';
+                    var looksNamePage = bodyLower.indexOf("what's your name") !== -1 || bodyLower.indexOf('whats your name') !== -1 ||
+                        bodyLower.indexOf('তোমার নাম কী') !== -1 || bodyLower.indexOf('আপনার নাম কী') !== -1 ||
+                        bodyLower.indexOf('first name') !== -1 || bodyLower.indexOf('surname') !== -1;
+                    if (looksNamePage && visibleTextInputs.length >= 2) {
+                        return { first: visibleTextInputs[0], last: visibleTextInputs[1], full: null };
+                    }
+                    if (looksNamePage && visibleTextInputs.length === 1) {
+                        return { first: null, last: null, full: visibleTextInputs[0] };
+                    }
+                    return { first: null, last: null, full: null };
+                }
+
+                function findAgeOrBirthdayControls() {
+                    var year = document.querySelector('select[name="birthday_year"], #year, select[id*="year"], select[aria-label*="year" i]');
+                    var month = document.querySelector('select[name="birthday_month"], #month, select[id*="month"], select[aria-label*="month" i]');
+                    var day = document.querySelector('select[name="birthday_day"], #day, select[id*="day"], select[aria-label*="day" i]');
+                    if (!isVisible(year)) {
+                        var selects = document.querySelectorAll('select');
+                        for (var si = 0; si < selects.length; si++) {
+                            var sel = selects[si];
+                            if (!isVisible(sel) || !sel.options) continue;
+                            var hasYearOpt = false;
+                            for (var oi = 0; oi < sel.options.length; oi++) {
+                                if (sel.options[oi].value === '1999' || (sel.options[oi].text || '').trim() === '1999') {
+                                    hasYearOpt = true;
+                                    break;
+                                }
+                            }
+                            if (hasYearOpt) { year = sel; }
+                            else if (sel.options.length >= 12 && sel.options.length <= 13 && !month) { month = sel; }
+                            else if (sel.options.length >= 28 && !day) { day = sel; }
+                        }
+                    }
+                    var birthdayDateInput = document.querySelector('input[name="birthday"], input[type="date"], input[name*="birthday"], input[aria-label*="birthday" i], input[placeholder*="birthday" i]');
+                    var ageInput = document.querySelector('input[name="birthday_age"], input[name="age"], input[id*="age"], input[aria-label*="age" i], input[placeholder*="age" i], input[placeholder*="বয়স" i], input[placeholder*="বয়স" i]');
+                    var bodyLower = document.body ? (document.body.innerText || '').toLowerCase() : '';
+                    if (!isVisible(ageInput) && (bodyLower.indexOf('how old are you') !== -1 || bodyLower.indexOf('enter your age') !== -1 || bodyLower.indexOf("what's your age") !== -1 || bodyLower.indexOf('বয়স লিখুন') !== -1 || bodyLower.indexOf('বয়স লিখুন') !== -1)) {
+                        var numInputs = document.querySelectorAll('input');
+                        for (var ni = 0; ni < numInputs.length; ni++) {
+                            var cand = numInputs[ni];
+                            if (isVisible(cand) && !cand.disabled && (cand.type || 'text').toLowerCase() !== 'password') {
+                                ageInput = cand;
+                                break;
+                            }
+                        }
+                    }
+                    var textYear = document.querySelector('input[name="birthday_year"], input[placeholder*="Year" i], input[aria-label*="Year" i]');
+                    var textMonth = document.querySelector('input[name="birthday_month"], input[placeholder*="Month" i], input[aria-label*="Month" i]');
+                    var textDay = document.querySelector('input[name="birthday_day"], input[placeholder*="Day" i], input[aria-label*="Day" i]');
+                    return { year: year, month: month, day: day, dateInput: birthdayDateInput, ageInput: ageInput, textYear: textYear, textMonth: textMonth, textDay: textDay };
+                }
+
+                function isWebLoginPage() {
+                    var bodyLower = document.body ? (document.body.innerText || '').toLowerCase() : '';
+                    if (document.querySelector('input[name="reg_passwd__"], input[autocomplete="new-password"]')) {
+                        return false;
+                    }
+                    if (document.querySelector('input[name="login"], button[name="login"], input[name="pass"], input[autocomplete="current-password"]')) {
+                        return true;
+                    }
+                    if (bodyLower.indexOf('forgotten password') !== -1 ||
+                        bodyLower.indexOf('forgot password') !== -1 ||
+                        bodyLower.indexOf('পাসওয়ার্ড ভুলে গেছেন') !== -1 ||
+                        bodyLower.indexOf('lupa kata sandi') !== -1) {
+                        return true;
+                    }
+                    return false;
+                }
+
                 function hasRegFormFields() {
+                    var names = findNameInputs();
+                    var bday = findAgeOrBirthdayControls();
+                    var isLoginPage = isWebLoginPage();
                     return !!(
-                        document.querySelector('input[name="firstname"], input[name="first_name"], input[name="firstName"], input[autocomplete="given-name"], input[data-sigil*="firstname"], input[id*="firstname"]') ||
-                        document.querySelector('input[name="lastname"], input[name="last_name"], input[name="lastName"], input[autocomplete="family-name"], input[data-sigil*="lastname"], input[id*="lastname"]') ||
-                        document.querySelector('select[name="birthday_year"], #year, select[id*="year"], input[name="birthday_age"], input[name*="age"]') ||
-                        document.querySelector('input[name="birthday"], input[type="date"], input[name*="birthday"]') ||
+                        names.first || names.last || names.full ||
+                        isVisible(bday.year) || isVisible(bday.dateInput) || isVisible(bday.ageInput) || isVisible(bday.textYear) ||
                         findWebPhoneInput() ||
                         document.querySelector('input[name="sex"], [role="radio"]') ||
-                        document.querySelector('input[type="password"], input[name="reg_passwd__"]')
+                        document.querySelector('input[name="reg_passwd__"], input[autocomplete="new-password"]') ||
+                        (!isLoginPage && document.querySelector('input[type="password"]'))
                     );
                 }
 
@@ -5131,13 +5441,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         'a[href*="/reg/"]',
                         'a[href*="/r.php"]',
                         'a[href*="/registration"]',
-                        'a[href*="reg?"]'
+                        'a[href*="reg?"]',
+                        'form[action*="/reg/"] input[type="submit"]',
+                        'form[action*="/reg/"] button[type="submit"]'
                     ];
                     for (var s = 0; s < directSelectors.length; s++) {
                         var els = document.querySelectorAll(directSelectors[s]);
                         for (var i = 0; i < els.length; i++) {
                             var el = els[i];
-                            if (isVisible(el) && !isMbasicLink(el)) {
+                            if (isVisible(el) && (allowMbasic || !isMbasicLink(el))) {
                                 var t = (el.innerText || el.value || el.getAttribute('aria-label') || '').trim().toLowerCase();
                                 if (!negativeWords.some(function(w) { return t.includes(w); })) {
                                     return el;
@@ -5219,7 +5531,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         'button._56bs',
                         'button',
                         'div[role="button"]',
-                        'a[role="button"]'
+                        'a[role="button"]',
+                        'span[role="button"]',
+                        'div[tabindex="0"]',
+                        'a'
                     ];
 
                     for (var s = 0; s < selectors.length; s++) {
@@ -5240,23 +5555,25 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 function findWebPhoneInput() {
-                    var el = document.querySelector('input[type="tel"]') ||
-                        document.querySelector('input[autocomplete="tel"]') ||
-                        document.querySelector('input[inputmode="tel"]') ||
-                        document.querySelector('input[name="reg_email__"]') ||
-                        document.querySelector('input[name="contactpoint"]');
-                    if (!isVisible(el)) return null;
-                    var t = (el.type || '').toLowerCase();
-                    var im = (el.getAttribute('inputmode') || '').toLowerCase();
-                    if (t === 'email' || im === 'email' || t === 'password') return null;
-                    return el;
+                    var candidates = document.querySelectorAll(
+                        'input[type="tel"], input[autocomplete="tel"], input[inputmode="tel"], input[name="reg_email__"], input[name="contactpoint"], input[name="phone"], input[name="mobile"]'
+                    );
+                    for (var i = 0; i < candidates.length; i++) {
+                        var el = candidates[i];
+                        if (!isVisible(el)) continue;
+                        var t = (el.type || '').toLowerCase();
+                        var im = (el.getAttribute('inputmode') || '').toLowerCase();
+                        if (t === 'email' || im === 'email' || t === 'password' || t === 'hidden') continue;
+                        return el;
+                    }
+                    return null;
                 }
 
                 function findSwitchToPhoneToggle() {
-                    var els = document.querySelectorAll('a, button, div[role="button"], span[role="button"]');
+                    var els = document.querySelectorAll('a, button, input[type="submit"], div[role="button"], span[role="button"]');
                     var phoneToggleKeywords = [
-                        'sign up with mobile number', 'use mobile number', 'mobile number instead',
-                        'use phone number', 'phone number instead', 'sign up with phone',
+                        'sign up with mobile number', 'use mobile number', 'use your mobile number', 'mobile number instead',
+                        'use phone number', 'use a phone number', 'phone number instead', 'sign up with phone',
                         'মোবাইল নম্বর ব্যবহার করুন', 'ফোন নম্বর ব্যবহার করুন', 'মোবাইল নম্বর দিয়ে সাইন আপ'
                     ];
                     for (var i = 0; i < els.length; i++) {
@@ -5349,14 +5666,23 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 function stepRunner() {
+                    if (window.__rcStopAuto) {
+                        if (window.__rcFbAutoInterval) {
+                            try { clearInterval(window.__rcFbAutoInterval); } catch (e) {}
+                            window.__rcFbAutoInterval = null;
+                        }
+                        unlockWebPhoneInputCurtain();
+                        return;
+                    }
                     var now = Date.now();
                     if (window.__rcStepLockUntil && now < window.__rcStepLockUntil) {
                         return;
                     }
                     var currentHost = (window.location && window.location.hostname ? window.location.hostname : '').toLowerCase();
                     var currentPath = (window.location && window.location.pathname ? window.location.pathname : '').toLowerCase();
-                    var isMbasicLanding = (currentHost === 'mbasic.facebook.com' && (currentPath === '' || currentPath === '/' || currentPath.indexOf('/login') === 0));
-                    if (isMbasicLanding && !hasRegFormFields()) {
+                    var isMbasicHost = (currentHost === 'mbasic.facebook.com');
+                    var isMbasicLanding = (isMbasicHost && (currentPath === '' || currentPath === '/' || currentPath.indexOf('/login') === 0));
+                    if (!allowMbasic && isMbasicLanding && !hasRegFormFields()) {
                         window.location.replace('${Z.FACEBOOK_REG_URL}locale=$safeLocaleParam');
                         return;
                     }
@@ -5367,7 +5693,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         if (!window.__rcLastCreateClick || (now - window.__rcLastCreateClick) > 1500) {
                             window.__rcLastCreateClick = now;
                             window.__rcStepLockUntil = now + 900;
-                            if (isMbasicLink(mbasicCreate)) {
+                            if (!allowMbasic && isMbasicLink(mbasicCreate)) {
                                 window.location.replace('${Z.FACEBOOK_REG_URL}locale=$safeLocaleParam');
                             } else {
                                 performDomClick(mbasicCreate);
@@ -5386,41 +5712,66 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         return;
                     }
 
-                    // Step 1: First Name & Last Name filled together, then click Next once
-                    var fNameInput = document.querySelector('input[name="firstname"], input[name="first_name"], input[name="firstName"], input[autocomplete="given-name"], input[data-sigil*="firstname"], input[id*="firstname"]');
-                    var lNameInput = document.querySelector('input[name="lastname"], input[name="last_name"], input[name="lastName"], input[autocomplete="family-name"], input[data-sigil*="lastname"], input[id*="lastname"]');
+                    // Detect visible registration sections so multi-field classic mbasic forms fill all fields before submit
+                    var nameFields = findNameInputs();
+                    var fNameInput = nameFields.first;
+                    var lNameInput = nameFields.last;
+                    var fullNameInput = nameFields.full;
                     var isFNameVisible = isVisible(fNameInput);
                     var isLNameVisible = isVisible(lNameInput);
+                    var isFullNameVisible = isVisible(fullNameInput);
+                    var hasNameVis = isFNameVisible || isLNameVisible || isFullNameVisible;
 
-                    if (isFNameVisible || isLNameVisible) {
-                        if (isFNameVisible) setVal(fNameInput, "$safeFName");
-                        if (isLNameVisible) setVal(lNameInput, "$safeLName");
-                        var fReady = !isFNameVisible || (fNameInput.value || '').trim().length > 0;
-                        var lReady = !isLNameVisible || (lNameInput.value || '').trim().length > 0;
-                        if (fReady && lReady && (!window.__rcLastNameClick || (now - window.__rcLastNameClick) > 1400)) {
-                            window.__rcLastNameClick = now;
-                            window.__rcStepLockUntil = now + 950;
-                            setTimeout(function() { triggerNext(); }, 80);
-                        }
-                        return;
-                    }
-
-                    // Step 2: 18+ Random Birthday / Age, then click Next once
-                    var year = document.querySelector('select[name="birthday_year"], #year, select[id*="year"]');
-                    var month = document.querySelector('select[name="birthday_month"], #month, select[id*="month"]');
-                    var day = document.querySelector('select[name="birthday_day"], #day, select[id*="day"]');
-                    var birthdayDateInput = document.querySelector('input[name="birthday"], input[type="date"], input[name*="birthday"]');
-                    var ageInput = document.querySelector('input[name="birthday_age"], input[name="age"], input[id*="age"]');
-                    var textYear = document.querySelector('input[name="birthday_year"], input[placeholder*="Year" i]');
-                    var textMonth = document.querySelector('input[name="birthday_month"], input[placeholder*="Month" i]');
-                    var textDay = document.querySelector('input[name="birthday_day"], input[placeholder*="Day" i]');
-
+                    var bday = findAgeOrBirthdayControls();
+                    var year = bday.year;
+                    var month = bday.month;
+                    var day = bday.day;
+                    var birthdayDateInput = bday.dateInput;
+                    var ageInput = bday.ageInput;
+                    var textYear = bday.textYear;
+                    var textMonth = bday.textMonth;
+                    var textDay = bday.textDay;
                     var isYearVisible = isVisible(year);
                     var isDateInputVisible = isVisible(birthdayDateInput);
                     var isAgeInputVisible = isVisible(ageInput);
                     var isTextYearVisible = isVisible(textYear);
+                    var hasBdayVis = isYearVisible || isDateInputVisible || isAgeInputVisible || isTextYearVisible;
 
-                    if (isYearVisible || isDateInputVisible || isAgeInputVisible || isTextYearVisible) {
+                    var phoneInput = findWebPhoneInput();
+                    var hasPhoneVis = !!phoneInput;
+
+                    var genderRadio = document.querySelector('input[name="sex"][value="$genderValue"]');
+                    var genderLabel = genderRadio ? (genderRadio.closest('label') || genderRadio.parentElement) : null;
+                    var isRadioVisible = isVisible(genderRadio) || isVisible(genderLabel);
+                    var roleRadios = document.querySelectorAll('div[role="radio"], [role="radiogroup"] [role="button"], span[role="radio"]');
+                    var hasGenderVis = isRadioVisible || (roleRadios && roleRadios.length >= 2 && isVisible(roleRadios[0]));
+
+                    var passInput = isWebLoginPage() ? null : document.querySelector('input[type="password"], input[name="reg_passwd__"], input[autocomplete="new-password"]');
+                    var hasPassVis = !!(passInput && isVisible(passInput));
+
+                    var visibleSectionCount = (hasNameVis ? 1 : 0) + (hasBdayVis ? 1 : 0) + (hasPhoneVis ? 1 : 0) + (hasGenderVis ? 1 : 0) + (hasPassVis ? 1 : 0);
+                    var isMultiFieldForm = visibleSectionCount >= 2;
+
+                    // Step 1: First Name & Last Name
+                    if (hasNameVis) {
+                        if (isFNameVisible) setVal(fNameInput, "$safeFName");
+                        if (isLNameVisible) setVal(lNameInput, "$safeLName");
+                        if (isFullNameVisible) setVal(fullNameInput, "$safeFName $safeLName".trim());
+                        var fReady = !isFNameVisible || (fNameInput.value || '').trim().length > 0;
+                        var lReady = !isLNameVisible || (lNameInput.value || '').trim().length > 0;
+                        var fullReady = !isFullNameVisible || (fullNameInput.value || '').trim().length > 0;
+                        if (!isMultiFieldForm) {
+                            if (fReady && lReady && fullReady && (!window.__rcLastNameClick || (now - window.__rcLastNameClick) > 1400)) {
+                                window.__rcLastNameClick = now;
+                                window.__rcStepLockUntil = now + 950;
+                                setTimeout(function() { triggerNext(); }, 80);
+                            }
+                            return;
+                        }
+                    }
+
+                    // Step 2: 18+ Random Birthday / Age
+                    if (hasBdayVis) {
                         if (isYearVisible) {
                             selectOptionClean(year, '$birthYear');
                             selectOptionClean(month, '$birthMonth');
@@ -5436,16 +5787,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (textMonth) setVal(textMonth, '$birthMonth');
                             if (textDay) setVal(textDay, '$birthDay');
                         }
-                        if (!window.__rcLastBirthdayClick || (now - window.__rcLastBirthdayClick) > 1400) {
-                            window.__rcLastBirthdayClick = now;
-                            window.__rcStepLockUntil = now + 950;
-                            setTimeout(function() { triggerNext(); }, 80);
+                        if (!isMultiFieldForm) {
+                            if (!window.__rcLastBirthdayClick || (now - window.__rcLastBirthdayClick) > 1400) {
+                                window.__rcLastBirthdayClick = now;
+                                window.__rcStepLockUntil = now + 950;
+                                setTimeout(function() { triggerNext(); }, 80);
+                            }
+                            return;
                         }
-                        return;
                     }
 
-                    // Step 3: Check & inject phone number, then click Next once
-                    var phoneInput = findWebPhoneInput();
+                    // Step 3: Check & inject phone number (always wait if phone is empty)
                     if (phoneInput) {
                         var pVal = (phoneInput.value || '').trim();
                         if (pVal.length < 5) {
@@ -5457,13 +5809,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             return;
                         } else {
                             unlockWebPhoneInputCurtain();
-                            if (!window.__rcLastPhoneNextClick || (now - window.__rcLastPhoneNextClick) > 1800) {
-                                window.__rcLastPhoneNextClick = now;
-                                window.__rcPhoneSubmitted = true;
-                                window.__rcStepLockUntil = now + 1000;
-                                setTimeout(function() { triggerNext(); }, 80);
+                            if (!isMultiFieldForm) {
+                                if (!window.__rcLastPhoneNextClick || (now - window.__rcLastPhoneNextClick) > 1800) {
+                                    window.__rcLastPhoneNextClick = now;
+                                    window.__rcPhoneSubmitted = true;
+                                    window.__rcStepLockUntil = now + 1000;
+                                    setTimeout(function() { triggerNext(); }, 80);
+                                }
+                                return;
                             }
-                            return;
                         }
                     } else {
                         unlockWebPhoneInputCurtain();
@@ -5480,13 +5834,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    // Step 4: Select configured gender, then click Next once
-                    var genderRadio = document.querySelector('input[name="sex"][value="$genderValue"]');
-                    var genderLabel = genderRadio ? (genderRadio.closest('label') || genderRadio.parentElement) : null;
-                    var isRadioVisible = isVisible(genderRadio) || isVisible(genderLabel);
-                    var roleRadios = document.querySelectorAll('div[role="radio"], [role="radiogroup"] [role="button"], span[role="radio"]');
-
-                    if (isRadioVisible || (roleRadios && roleRadios.length >= 2 && isVisible(roleRadios[0]))) {
+                    // Step 4: Select configured gender
+                    if (hasGenderVis) {
                         if (isRadioVisible && genderRadio) {
                             if (!genderRadio.checked) {
                                 if (genderLabel && genderLabel !== genderRadio) {
@@ -5514,17 +5863,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                 }
                             }
                         }
-                        if (!window.__rcLastGenderClick || (now - window.__rcLastGenderClick) > 1400) {
-                            window.__rcLastGenderClick = now;
-                            window.__rcStepLockUntil = now + 950;
-                            setTimeout(function() { triggerNext(); }, 80);
+                        if (!isMultiFieldForm) {
+                            if (!window.__rcLastGenderClick || (now - window.__rcLastGenderClick) > 1400) {
+                                window.__rcLastGenderClick = now;
+                                window.__rcStepLockUntil = now + 950;
+                                setTimeout(function() { triggerNext(); }, 80);
+                            }
+                            return;
                         }
-                        return;
                     }
 
-                    // Step 5: Fill configured password, then click Sign Up once
-                    var passInput = document.querySelector('input[type="password"], input[name="reg_passwd__"], input[autocomplete="new-password"]');
-                    if (passInput && isVisible(passInput)) {
+                    // Step 5: Fill configured password, then click Sign Up once (never on login page)
+                    if (hasPassVis) {
                         var p = $savedPassLiteral;
                         if (!p || p.trim() === "") {
                             if (window.AndroidBridge && !window.passAlertTriggered) {
@@ -5547,6 +5897,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                                     triggerNext();
                                 }
                             }, 80);
+                        }
+                        return;
+                    }
+
+                    // If a multi-field form without password still has all visible fields populated, advance
+                    if (isMultiFieldForm && visibleSectionCount > 0) {
+                        if (!window.__rcLastMultiNextClick || (now - window.__rcLastMultiNextClick) > 1400) {
+                            window.__rcLastMultiNextClick = now;
+                            window.__rcStepLockUntil = now + 950;
+                            setTimeout(function() { triggerNext(); }, 80);
                         }
                         return;
                     }
@@ -5577,7 +5937,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 }
 
                 window.fbAutoPulse = function() { try { stepRunner(); } catch (e) {} };
-                setInterval(stepRunner, 600);
+                window.__rcFbAutoInterval = setInterval(stepRunner, 600);
                 stepRunner();
             })();
         """.trimIndent()
@@ -5765,9 +6125,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         """.trimIndent()
     }
 
-    private fun buildTwoFaAutomationScript(): String {
+    internal fun buildTwoFaAutomationScript(): String {
         val rawPass = getEffectiveCurrentPassword()
         val quotedPass = JSONObject.quote(rawPass)
+        val sessionSecret = currentTwoFaSessionSecret
+        val sessionOtp = if (sessionSecret.isNotEmpty()) {
+            try {
+                TotpHelper.generateTOTP(sessionSecret.replace(Regex("[\\s\\-]"), ""))
+            } catch (_: Exception) {
+                ""
+            }
+        } else {
+            ""
+        }
+        val quotedSessionSecret = JSONObject.quote(sessionSecret)
+        val quotedSessionOtp = JSONObject.quote(sessionOtp)
         return """
             (function() {
                 try {
@@ -5776,6 +6148,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     document.hasFocus = function() { return true; };
                 } catch (e) {}
                 window.__twoFaSavedPass = $quotedPass;
+                if (!window.__twoFaLastSecret && $quotedSessionSecret) {
+                    window.__twoFaLastSecret = $quotedSessionSecret;
+                }
+                if (!window.generatedTotpCode && $quotedSessionOtp) {
+                    window.generatedTotpCode = $quotedSessionOtp;
+                }
                 if (window.twoFaRunnerActive) {
                     if (typeof window.twoFaPulse === 'function') window.twoFaPulse();
                     return;
@@ -5784,22 +6162,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 var state = {
                     profile: false,
+                    profileAttempts: 0,
+                    lastProfileTryAt: 0,
                     passAttempts: 0,
                     lastPassTryAt: 0,
                     lastTriedPass: '',
                     passFailed: false,
                     missingPassNotified: false,
-                    method: false,
+                    methodAttempts: 0,
+                    lastMethodTryAt: 0,
+                    introAttempts: 0,
+                    lastIntroTryAt: 0,
                     key: false,
-                    enter: false,
-                    code: false,
+                    keyNextAttempts: 0,
+                    lastKeyNextAt: 0,
+                    codeAttempts: 0,
+                    lastCodeTryAt: 0,
+                    lastFilledCode: '',
+                    lastSubmittedCode: '',
+                    rejectedCode: '',
                     done: false
                 };
 
                 function isVisible(el) {
                     if (!el) return false;
                     var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
-                    return (el.offsetWidth > 0 || el.offsetHeight > 0 || (rect && rect.width > 0 && rect.height > 0));
+                    if (el.offsetWidth <= 0 && el.offsetHeight <= 0 && (!rect || rect.width <= 0 || rect.height <= 0)) {
+                        return false;
+                    }
+                    try {
+                        if (el.closest && el.closest('[aria-hidden="true"], [hidden]')) return false;
+                        var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                        if (st && (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0')) return false;
+                    } catch (e) {}
+                    return true;
                 }
 
                 function setVal(el, val) {
@@ -5831,6 +6227,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 function triggerClick(el) {
                     if (!el) return false;
                     try {
+                        if (typeof el.scrollIntoView === 'function') {
+                            el.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+                        }
+                    } catch (e) {}
+                    try {
                         if (typeof PointerEvent === 'function') {
                             el.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, pointerId: 1, pointerType: 'touch' }));
                         }
@@ -5849,17 +6250,84 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     if (!el || !isVisible(el)) return false;
                     if (el.disabled) return false;
                     if (el.getAttribute('aria-disabled') === 'true') return false;
+                    if (el.getAttribute('data-disabled') === 'true') return false;
+                    try {
+                        var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+                        if (st && st.pointerEvents === 'none') return false;
+                    } catch (e) {}
                     return true;
                 }
 
-                function clickBtn(reg) {
-                    var btns = document.querySelectorAll('button, div[role="button"], input[type="submit"], a[role="button"]');
-                    for (var i = 0; i < btns.length; i++) {
-                        var b = btns[i];
-                        if (!isEnabledBtn(b)) continue;
-                        var t = (b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').trim();
-                        if (reg.test(t)) {
-                            return triggerClick(b);
+                function collectCandidateButtons(root) {
+                    var scope = root || document;
+                    return scope.querySelectorAll('button, div[role="button"], input[type="submit"], a[role="button"], span[role="button"], div[tabindex="0"]');
+                }
+
+                function clickBtn(reg, preferredRoot, skipReg) {
+                    var roots = [];
+                    if (preferredRoot) roots.push(preferredRoot);
+                    var dialogs = document.querySelectorAll('div[role="dialog"]');
+                    for (var d = dialogs.length - 1; d >= 0; d--) {
+                        if (isVisible(dialogs[d]) && dialogs[d] !== preferredRoot) {
+                            roots.push(dialogs[d]);
+                        }
+                    }
+                    if (!preferredRoot) roots.push(document);
+                    for (var rIdx = 0; rIdx < roots.length; rIdx++) {
+                        var btns = collectCandidateButtons(roots[rIdx]);
+                        for (var i = 0; i < btns.length; i++) {
+                            var b = btns[i];
+                            if (!isEnabledBtn(b)) continue;
+                            var isPlainTabDiv = (b.tagName === 'DIV' && b.getAttribute('role') !== 'button');
+                            if (isPlainTabDiv && b.querySelector && b.querySelector('input')) continue;
+                            var t = (b.innerText || b.textContent || b.value || b.getAttribute('aria-label') || '').trim();
+                            if (!t || (isPlainTabDiv && t.length > 40)) continue;
+                            if (skipReg && skipReg.test(t)) continue;
+                            if (reg.test(t)) {
+                                return triggerClick(b);
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                function clickTwoFaNextBtn(codeInputOnPage) {
+                    var skipReg = /resend|try another|get help|can't access|forgot|back|cancel|close|আবার পাঠান|ফিরে|বাতিল|বন্ধ/i;
+                    var exactNextReg = /^(Next|Continue|Confirm|Verify|Submit|Turn on|Activate|Enable|Done|পরবর্তী|চালিয়ে যান|নিশ্চিত করুন|নিশ্চিত|যাচাই করুন|জমা দিন|চালু করুন|Lanjutkan|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее)$/i;
+                    var nextReg = /Next|Continue|Confirm|Verify|Submit|Turn on|Activate|Enable|পরবর্তী|চালিয়ে যান|নিশ্চিত|যাচাই|জমা|চালু|Lanjutkan|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее/i;
+                    var dialogRoot = (codeInputOnPage && codeInputOnPage.closest) ? codeInputOnPage.closest('div[role="dialog"]') : null;
+                    var formRoot = (codeInputOnPage && codeInputOnPage.closest) ? codeInputOnPage.closest('form') : null;
+                    var preferred = dialogRoot || formRoot || null;
+                    if (clickBtn(exactNextReg, preferred, skipReg)) return true;
+                    if (clickBtn(nextReg, preferred, skipReg)) return true;
+                    if (preferred) {
+                        if (clickBtn(exactNextReg, document, skipReg)) return true;
+                        if (clickBtn(nextReg, document, skipReg)) return true;
+                    }
+                    var searchRoot = preferred || document;
+                    var submits = searchRoot.querySelectorAll('button[type="submit"], input[type="submit"]');
+                    for (var s = 0; s < submits.length; s++) {
+                        if (isEnabledBtn(submits[s])) {
+                            var stxt = (submits[s].innerText || submits[s].textContent || submits[s].value || submits[s].getAttribute('aria-label') || '').trim();
+                            if (!skipReg.test(stxt)) return triggerClick(submits[s]);
+                        }
+                    }
+                    if (codeInputOnPage) {
+                        try {
+                            codeInputOnPage.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                            codeInputOnPage.dispatchEvent(new KeyboardEvent('keypress', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                            codeInputOnPage.dispatchEvent(new KeyboardEvent('keyup', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+                        } catch (e) {}
+                        if (formRoot) {
+                            try {
+                                if (typeof formRoot.requestSubmit === 'function') {
+                                    formRoot.requestSubmit();
+                                    return true;
+                                } else if (typeof formRoot.submit === 'function') {
+                                    formRoot.submit();
+                                    return true;
+                                }
+                            } catch (e) {}
                         }
                     }
                     return false;
@@ -5889,16 +6357,126 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     return false;
                 }
 
+                function isLikelyBase32Secret(raw) {
+                    if (!raw) return false;
+                    var trimmed = raw.trim();
+                    var compact = trimmed.replace(/[\s\-]/g, '');
+                    if (!/^[A-Z2-7]{16,64}$/i.test(compact)) return false;
+                    var hasLower = /[a-z]/.test(trimmed);
+                    var hasDigit = /[2-7]/.test(compact);
+                    var hasSep = /[\s\-]/.test(trimmed);
+                    if (hasLower && (hasSep || !hasDigit)) return false;
+                    if (hasSep && /\b(your|code|from|this|into|that|with|will|help|copy|step|more|here|when|have|need|turn|only|text|then|next|done|back|open|apps|keep|safe|lost|even|just|also|each|most|some|such|many|very|much|well|make|like|time|look|work|used|uses)\b/i.test(trimmed)) {
+                        return false;
+                    }
+                    return !hasLower || hasDigit;
+                }
+
                 function findReal2FaSecretKey() {
+                    var fastNodes = document.querySelectorAll('input[readonly], code, pre, [dir="ltr"], strong');
+                    for (var fIdx = 0; fIdx < fastNodes.length; fIdx++) {
+                        var fNode = fastNodes[fIdx];
+                        if (!isVisible(fNode)) continue;
+                        if (fNode.querySelector && fNode.querySelector('input, button')) continue;
+                        var fTxt = (fNode.tagName === 'INPUT' ? (fNode.value || '') : (fNode.innerText || fNode.textContent || '')).trim();
+                        if (!fTxt || fTxt.length > 80) continue;
+                        if (isLikelyBase32Secret(fTxt)) {
+                            return fTxt;
+                        }
+                    }
                     var bodyText = document.body ? (document.body.innerText || '') : '';
-                    var match = bodyText.match(/\b([A-Z2-7]{4}[\s\-]+[A-Z2-7]{4}[\s\-]+[A-Z2-7]{4}[\s\-]+[A-Z2-7]{4}[\s\-]+[A-Z2-7]{4}[\s\-]+[A-Z2-7]{4}[\s\-]+[A-Z2-7]{4}[\s\-]+[A-Z2-7]{4})\b/i);
-                    if (match && match[1]) {
-                        return match[1].trim();
+                    var re8 = /\b([A-Z2-7]{4}(?:[\s\-]+[A-Z2-7]{4}){7})\b/gi;
+                    var m8;
+                    while ((m8 = re8.exec(bodyText)) !== null) {
+                        if (m8[1] && isLikelyBase32Secret(m8[1])) {
+                            return m8[1].trim();
+                        }
+                    }
+                    var re4 = /\b([A-Z2-7]{4}(?:[\s\-]+[A-Z2-7]{4}){3})\b/gi;
+                    var m4;
+                    while ((m4 = re4.exec(bodyText)) !== null) {
+                        if (m4[1] && isLikelyBase32Secret(m4[1])) {
+                            return m4[1].trim();
+                        }
+                    }
+                    var reLong = /\b([A-Z2-7]{16,64})\b/gi;
+                    var mLong;
+                    while ((mLong = reLong.exec(bodyText)) !== null) {
+                        if (mLong[1] && isLikelyBase32Secret(mLong[1])) {
+                            return mLong[1].trim();
+                        }
+                    }
+                    var codeNodes = document.querySelectorAll('span, div, p');
+                    for (var idx = 0; idx < codeNodes.length; idx++) {
+                        var node = codeNodes[idx];
+                        if (node.children && node.children.length > 0) continue;
+                        var rawTxt = (node.textContent || '').trim();
+                        if (!rawTxt || rawTxt.length < 16 || rawTxt.length > 80) continue;
+                        if (isLikelyBase32Secret(rawTxt) && isVisible(node)) {
+                            return rawTxt;
+                        }
                     }
                     return null;
                 }
 
+                function findTotpCodeInput(hasTwoFaContext) {
+                    var rejectType = /^(password|hidden|radio|checkbox|submit|button|email|search|date|datetime-local|month|week|time|file|range|color)$/i;
+                    var rejectHint = /search|খুঁজুন|email|mail|phone|mobile|pass|পাসওয়ার্ড/i;
+                    var codeHint = /code|otp|totp|token|digit|pin|auth|verify|security|কোড|ওটিপি|পিন/i;
+                    var scopes = [];
+                    var dialogs = document.querySelectorAll('div[role="dialog"]');
+                    for (var d = dialogs.length - 1; d >= 0; d--) {
+                        if (isVisible(dialogs[d])) scopes.push(dialogs[d]);
+                    }
+                    scopes.push(document);
+
+                    var fallbackCandidate = null;
+                    for (var sIdx = 0; sIdx < scopes.length; sIdx++) {
+                        var inputs = scopes[sIdx].querySelectorAll('input');
+                        for (var j = 0; j < inputs.length; j++) {
+                            var inp = inputs[j];
+                            if (!isVisible(inp) || inp.disabled || inp.readOnly) continue;
+                            var t = (inp.getAttribute('type') || inp.type || 'text').toLowerCase();
+                            if (rejectType.test(t)) continue;
+                            var parentForm = inp.closest ? inp.closest('form') : null;
+                            if (parentForm && parentForm.querySelector('input[type="password"]')) continue;
+                            var hintText = [
+                                inp.name || '',
+                                inp.id || '',
+                                inp.placeholder || '',
+                                inp.getAttribute('aria-label') || '',
+                                inp.getAttribute('autocomplete') || '',
+                                inp.getAttribute('inputmode') || ''
+                            ].join(' ');
+                            if (rejectHint.test(hintText)) continue;
+                            var isHighConf = (inp.inputMode === 'numeric') ||
+                                (inp.getAttribute('autocomplete') === 'one-time-code') ||
+                                (inp.maxLength > 0 && inp.maxLength <= 10) ||
+                                codeHint.test(hintText);
+                            if (isHighConf) return inp;
+                            if (!fallbackCandidate) fallbackCandidate = inp;
+                        }
+                    }
+                    if (fallbackCandidate && hasTwoFaContext) return fallbackCandidate;
+                    return null;
+                }
+
+                function findSplitDigitGroup(anchorInp) {
+                    if (!anchorInp || anchorInp.maxLength !== 1) return null;
+                    var container = (anchorInp.closest && (anchorInp.closest('div[role="dialog"]') || anchorInp.closest('form'))) || document;
+                    var all = container.querySelectorAll('input');
+                    var group = [];
+                    for (var i = 0; i < all.length; i++) {
+                        var el = all[i];
+                        if (isVisible(el) && !el.disabled && !el.readOnly && el.maxLength === 1) {
+                            group.push(el);
+                        }
+                    }
+                    return group.length === 6 ? group : null;
+                }
+
                 function twoFaLoop() {
+                    var now = Date.now();
                     var body = document.body ? (document.body.innerText || '') : '';
                     var bodyLower = body.toLowerCase();
 
@@ -5935,7 +6513,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             if (busySpinner && isVisible(busySpinner)) {
                                 return;
                             }
-                            var now = Date.now();
                             if (!state.passFailed && state.passAttempts < 6 && (now - state.lastPassTryAt > 1800)) {
                                 state.lastPassTryAt = now;
                                 state.passAttempts++;
@@ -5950,57 +6527,180 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
-                    // 2. Check 2FA method radio selection
-                    var radios = document.querySelectorAll('input[type="radio"]');
-                    if (radios.length > 0 && !state.method && !findReal2FaSecretKey()) {
-                        state.method = true;
-                        var rad = radios[0];
-                        rad.click(); rad.checked = true; rad.dispatchEvent(new Event('change', { bubbles: true }));
-                        setTimeout(function() { clickBtn(/Continue|Next|চালিয়ে যান|পরবর্তী|Lanjutkan|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее/i); }, 400);
-                        return;
+                    var codeInputOnPage = findTotpCodeInput(true);
+                    var needKeyScan = !codeInputOnPage || (!state.key && !window.__twoFaLastSecret);
+                    var realKeyOnPage = needKeyScan ? findReal2FaSecretKey() : null;
+                    if (!codeInputOnPage) {
+                        var hasTwoFaContext = !!(
+                            realKeyOnPage ||
+                            state.key ||
+                            window.generatedTotpCode ||
+                            window.__twoFaLastSecret ||
+                            /6-digit|enter code|enter the code|confirmation code|authentication app|authenticator|কোড লিখুন|৬-অঙ্কের/i.test(body)
+                        );
+                        codeInputOnPage = findTotpCodeInput(hasTwoFaContext);
                     }
 
-                    // 3. Extract 2FA secret key
-                    if (!state.key) {
-                        var realKey = findReal2FaSecretKey();
-                        if (realKey) {
-                            state.key = true;
-                            if (window.TwoFaBridge) {
-                                window.TwoFaBridge.onKeyFound(realKey);
-                            }
-                            setTimeout(function() {
-                                if (clickBtn(/Enter code|Next|কোড লিখুন|পরবর্তী|Continue|চালিয়ে যান|Lanjutkan|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее/i)) {
-                                    state.enter = true;
-                                }
-                            }, 600);
-                            return;
-                        }
-                    }
+                    // 2. Check 2FA method selection (native radio or role="radio" / Authentication app option)
+                    if (!realKeyOnPage && !codeInputOnPage) {
+                        var radios = document.querySelectorAll('input[type="radio"]');
+                        var roleRadios = document.querySelectorAll('div[role="radio"], span[role="radio"], [role="radiogroup"] [role="button"]');
+                        var appRegex = /authentication app|authenticator app|use an authentication app|অথেনটিকেশন অ্যাপ|tambahkan aplikasi/i;
+                        var pickedMethodEl = null;
 
-                    // 4. Fill 6-digit TOTP code
-                    if (window.generatedTotpCode && !state.code) {
-                        var inputs = document.querySelectorAll('input[type="text"], input[inputmode="numeric"], input[name*="code"], input[placeholder*="6"]');
-                        var codeInput = null;
-                        for (var j = 0; j < inputs.length; j++) {
-                            var inp = inputs[j];
-                            if (isVisible(inp) && !inp.closest('form')?.querySelector('input[type="password"]')) {
-                                codeInput = inp;
+                        for (var r = 0; r < radios.length; r++) {
+                            if (!isVisible(radios[r])) continue;
+                            var lbl = radios[r].closest('label') || radios[r].parentElement;
+                            var lblTxt = lbl ? (lbl.innerText || lbl.textContent || '') : '';
+                            if (appRegex.test(lblTxt)) {
+                                pickedMethodEl = radios[r];
                                 break;
                             }
+                            if (!pickedMethodEl) pickedMethodEl = radios[r];
                         }
-                        if (codeInput) {
-                            state.code = true;
-                            setVal(codeInput, window.generatedTotpCode);
-                            setTimeout(function() {
-                                clickBtn(/Next|Continue|চালিয়ে যান|পরবর্তী|Submit|নিশ্চিত|Lanjutkan|Confirm|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее/i);
-                            }, 500);
+                        if (!pickedMethodEl) {
+                            for (var rr = 0; rr < roleRadios.length; rr++) {
+                                if (!isVisible(roleRadios[rr])) continue;
+                                var rrTxt = (roleRadios[rr].innerText || roleRadios[rr].getAttribute('aria-label') || '');
+                                if (appRegex.test(rrTxt)) {
+                                    pickedMethodEl = roleRadios[rr];
+                                    break;
+                                }
+                                if (!pickedMethodEl) pickedMethodEl = roleRadios[rr];
+                            }
+                        }
+
+                        if (pickedMethodEl && state.methodAttempts < 6) {
+                            if (now - state.lastMethodTryAt > 1800) {
+                                state.lastMethodTryAt = now;
+                                state.methodAttempts++;
+                                if (pickedMethodEl.tagName === 'INPUT') {
+                                    if (!pickedMethodEl.checked) {
+                                        triggerClick(pickedMethodEl);
+                                        pickedMethodEl.checked = true;
+                                        try { pickedMethodEl.dispatchEvent(new Event('change', { bubbles: true })); } catch (e) {}
+                                    }
+                                } else if (pickedMethodEl.getAttribute('aria-checked') !== 'true') {
+                                    triggerClick(pickedMethodEl);
+                                }
+                                setTimeout(function() {
+                                    clickBtn(/Continue|Next|চালিয়ে যান|পরবর্তী|Lanjutkan|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее/i);
+                                }, 400);
+                            }
                             return;
                         }
                     }
 
-                    // 5. Done button
+                    // 3. Extract 2FA secret key & advance ONLY if code input is not already visible
+                    if (realKeyOnPage && (!codeInputOnPage || (!state.key && !window.__twoFaLastSecret))) {
+                        window.__twoFaLastSecret = realKeyOnPage;
+                        if (!state.key) {
+                            state.key = true;
+                            if (window.TwoFaBridge) {
+                                window.TwoFaBridge.onKeyFound(realKeyOnPage);
+                            }
+                        }
+                        if (!codeInputOnPage) {
+                            if (state.keyNextAttempts < 6 && (now - state.lastKeyNextAt > 1500)) {
+                                state.lastKeyNextAt = now;
+                                state.keyNextAttempts++;
+                                setTimeout(function() {
+                                    clickBtn(/Enter code|Next|কোড লিখুন|পরবর্তী|Continue|চালিয়ে যান|Lanjutkan|Siguiente|Suivant|Weiter|Avanti|Continuar|Tiếp tục|التالي|Далее/i, null, /back|cancel|close|ফিরে|বাতিল|বন্ধ/i);
+                                }, 350);
+                            }
+                            return;
+                        }
+                    }
+
+                    // 4. Fill 6-digit TOTP code & press Next/Continue/Confirm
+                    if (codeInputOnPage) {
+                        var hasWrongCodeBanner = bodyLower.indexOf("code isn't right") !== -1 ||
+                            bodyLower.indexOf("isn't right") !== -1 ||
+                            bodyLower.indexOf("please try again") !== -1 ||
+                            bodyLower.indexOf("invalid code") !== -1 ||
+                            bodyLower.indexOf("incorrect code") !== -1 ||
+                            bodyLower.indexOf("কোডটি সঠিক নয়") !== -1 ||
+                            bodyLower.indexOf("সঠিক নয়") !== -1;
+                        if (hasWrongCodeBanner && state.lastSubmittedCode) {
+                            state.rejectedCode = state.lastSubmittedCode;
+                        }
+                        var activeSecret = (!state.key && !window.__twoFaLastSecret && realKeyOnPage)
+                            ? realKeyOnPage
+                            : (window.__twoFaLastSecret || realKeyOnPage || '');
+                        var liveTotp = '';
+                        if (window.TwoFaBridge && typeof window.TwoFaBridge.getGeneratedTotp === 'function') {
+                            try {
+                                liveTotp = (window.TwoFaBridge.getGeneratedTotp(activeSecret) || '').trim();
+                            } catch (e) {}
+                        }
+                        if (!liveTotp && window.generatedTotpCode) {
+                            liveTotp = ('' + window.generatedTotpCode).trim();
+                        }
+                        if (liveTotp) {
+                            window.generatedTotpCode = liveTotp;
+                            if (state.rejectedCode && liveTotp === state.rejectedCode) {
+                                return;
+                            }
+                            if (state.lastFilledCode !== liveTotp) {
+                                state.lastFilledCode = liveTotp;
+                                state.rejectedCode = '';
+                                state.codeAttempts = 0;
+                                state.lastCodeTryAt = 0;
+                            }
+                            var splitGroup = findSplitDigitGroup(codeInputOnPage);
+                            var currentDigits = splitGroup
+                                ? splitGroup.map(function(box) { return (box.value || '').trim(); }).join('').replace(/\D/g, '')
+                                : (codeInputOnPage.value || '').replace(/\D/g, '');
+                            var needsFill = currentDigits !== liveTotp;
+                            var canAct = (needsFill && (now - state.lastCodeTryAt > 600)) || (state.codeAttempts < 10 && (now - state.lastCodeTryAt > 1400));
+                            if (canAct) {
+                                state.lastCodeTryAt = now;
+                                state.codeAttempts++;
+                                state.lastSubmittedCode = liveTotp;
+                                if (needsFill) {
+                                    if (splitGroup) {
+                                        for (var si = 0; si < 6; si++) {
+                                            setVal(splitGroup[si], liveTotp.charAt(si));
+                                        }
+                                    } else {
+                                        setVal(codeInputOnPage, liveTotp);
+                                    }
+                                }
+                                (function(targetInp, targetGroup, targetCode) {
+                                    setTimeout(function() {
+                                        if (!targetInp || !isVisible(targetInp)) return;
+                                        if (targetGroup) {
+                                            var curG = targetGroup.map(function(box) { return (box.value || '').trim(); }).join('').replace(/\D/g, '');
+                                            if (curG !== targetCode) {
+                                                for (var k = 0; k < 6; k++) setVal(targetGroup[k], targetCode.charAt(k));
+                                            }
+                                            clickTwoFaNextBtn(targetGroup[5]);
+                                        } else {
+                                            var curV = (targetInp.value || '').replace(/\D/g, '');
+                                            if (curV !== targetCode) setVal(targetInp, targetCode);
+                                            clickTwoFaNextBtn(targetInp);
+                                        }
+                                    }, 280);
+                                    setTimeout(function() {
+                                        if (targetInp && document.contains(targetInp) && isVisible(targetInp)) {
+                                            clickTwoFaNextBtn(targetGroup ? targetGroup[5] : targetInp);
+                                        }
+                                    }, 750);
+                                })(codeInputOnPage, splitGroup, liveTotp);
+                            }
+                            return;
+                        }
+                    }
+
+                    // 5. Done / Finish button (or confirmation banner)
+                    var isTwoFaDoneScreen = bodyLower.indexOf('two-factor authentication is on') !== -1 ||
+                        bodyLower.indexOf('two-factor authentication is turned on') !== -1 ||
+                        bodyLower.indexOf('টু-ফ্যাক্টর অথেনটিকেশন চালু') !== -1;
                     if (!state.done) {
-                        if (clickBtn(/^Done$|^সম্পন্ন$|^সমাপ্ত$|^Selesai$|^Listo$|^Terminé$|^Fertig$|^Concluído$|^Готово$|^تم$/i)) {
+                        var doneReg = isTwoFaDoneScreen
+                            ? /^Done$|^Finish$|^Close$|^Got it$|^সম্পন্ন$|^সমাপ্ত$|^শেষ করুন$|^Selesai$|^Listo$|^Terminé$|^Fertig$|^Concluído$|^Готово$|^تم$/i
+                            : /^Done$|^Finish$|^সম্পন্ন$|^সমাপ্ত$|^শেষ করুন$|^Selesai$|^Listo$|^Terminé$|^Fertig$|^Concluído$|^Готово$|^تم$/i;
+                        if (clickBtn(doneReg)) {
                             state.done = true;
                             if (window.TwoFaBridge && typeof window.TwoFaBridge.on2FaFinished === 'function') {
                                 window.TwoFaBridge.on2FaFinished();
@@ -6009,14 +6709,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         }
                     }
 
+                    // 5b. Intro "Get started" / "Add app" / "Set up" screen before method selection
+                    if (!realKeyOnPage && !codeInputOnPage && state.introAttempts < 4 && (now - state.lastIntroTryAt > 1800)) {
+                        var introBtnReg = /Get started|Add app|Set up two-factor|Set up authentication|শুরু করুন/i;
+                        var btnsAll = document.querySelectorAll('button, div[role="button"], a[role="button"]');
+                        for (var ib = 0; ib < btnsAll.length; ib++) {
+                            if (isEnabledBtn(btnsAll[ib]) && introBtnReg.test((btnsAll[ib].innerText || btnsAll[ib].getAttribute('aria-label') || '').trim())) {
+                                state.lastIntroTryAt = now;
+                                state.introAttempts++;
+                                triggerClick(btnsAll[ib]);
+                                return;
+                            }
+                        }
+                    }
+
                     // 6. Account / Profile selector row (only when no password/radio/key/code screen is visible)
-                    if (!state.profile) {
-                        var rows = document.querySelectorAll('div[role="listitem"] div[role="button"], div[role="button"][tabindex="0"]');
+                    if (state.profileAttempts < 3 && (now - state.lastProfileTryAt > 2200)) {
+                        var rows = document.querySelectorAll('div[role="listitem"] div[role="button"], div[role="listitem"] a, div[role="button"][tabindex="0"], a[role="link"][href*="two_factor"]');
                         for (var i = 0; i < rows.length; i++) {
                             var rText = (rows[i].innerText || '').toLowerCase();
                             var isHelper = rText.includes('forgot') || rText.includes('help') || rText.includes('learn more') || rText.includes('privacy') || rText.includes('terms') || rText.includes('back') || rText.includes('close');
                             if (!isHelper && (rText.includes('facebook') || rows[i].querySelector('img')) && isVisible(rows[i])) {
                                 state.profile = true;
+                                state.profileAttempts++;
+                                state.lastProfileTryAt = now;
                                 triggerClick(rows[i]);
                                 return;
                             }
@@ -6024,16 +6740,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
 
-                window.twoFaPulse = function() { try { twoFaLoop(); } catch (e) {} };
-                setInterval(twoFaLoop, 300);
+                function stopTwoFaAutomationLoops() {
+                    if (window.__rcTwoFaInterval) {
+                        try { clearInterval(window.__rcTwoFaInterval); } catch (e) {}
+                        window.__rcTwoFaInterval = null;
+                    }
+                    if (window.__rcTwoFaObserver) {
+                        try { window.__rcTwoFaObserver.disconnect(); } catch (e) {}
+                        window.__rcTwoFaObserver = null;
+                    }
+                }
+
+                window.twoFaPulse = function() {
+                    if (state.done) {
+                        stopTwoFaAutomationLoops();
+                        return;
+                    }
+                    try { twoFaLoop(); } catch (e) {}
+                };
+                stopTwoFaAutomationLoops();
+                window.__rcTwoFaInterval = setInterval(window.twoFaPulse, 400);
                 try {
-                    var twoFaObs = new MutationObserver(function() {
+                    window.__rcTwoFaObserver = new MutationObserver(function() {
+                        if (state.done) {
+                            stopTwoFaAutomationLoops();
+                            return;
+                        }
                         if (!window.__twoFaMutPending) {
                             window.__twoFaMutPending = true;
-                            setTimeout(function() { window.__twoFaMutPending = false; twoFaLoop(); }, 30);
+                            setTimeout(function() { window.__twoFaMutPending = false; window.twoFaPulse(); }, 50);
                         }
                     });
-                    if (document.documentElement) twoFaObs.observe(document.documentElement, { childList: true, subtree: true });
+                    if (document.documentElement) window.__rcTwoFaObserver.observe(document.documentElement, { childList: true, subtree: true });
                 } catch (e) {}
                 twoFaLoop();
             })();
@@ -6231,10 +6969,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 appContext.startActivity(launchIntent)
             } catch (_: Throwable) {
-                showToast("🚀 Auto Create ON — আপনার FB / Messenger / Clone অ্যাপটি ওপেন করুন!")
+                showToast("🚀 Auto Create ON — আপনার FB / Messenger / Via / Clone অ্যাপটি ওপেন করুন!")
             }
         } else {
-            showToast("🚀 Auto Create ON — আপনার FB / Messenger / Clone অ্যাপটি ওপেন করুন!")
+            showToast("🚀 Auto Create ON — আপনার FB / Messenger / Via / Clone অ্যাপটি ওপেন করুন!")
         }
     }
 

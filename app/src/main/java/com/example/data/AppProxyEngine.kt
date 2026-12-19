@@ -192,8 +192,8 @@ data class ProxyRuntimeState(
     val vpnPermissionNeeded: Boolean = false,
     val isTesting: Boolean = false,
     val isAutoResolving: Boolean = false,
-    val autoCountryProxyEnabled: Boolean = true,
-    val autoConnectProxyEnabled: Boolean = true,
+    val autoCountryProxyEnabled: Boolean = false,
+    val autoConnectProxyEnabled: Boolean = false,
     val proxyForCheckOnly: Boolean = false,
     val agreeProxyEnabled: Boolean = false,
     val localPort: Int = 0,
@@ -308,7 +308,7 @@ object AppProxyEngine {
         val activeJson = sp.getString(KEY_ACTIVE_PROFILE, "") ?: ""
         val savedJson = sp.getString(KEY_SAVED_PROFILES, "") ?: ""
         val wasEnabled = sp.getBoolean(KEY_PROXY_ENABLED, false)
-        val autoConnect = sp.getBoolean(KEY_AUTO_CONNECT_PROXY, true)
+        val autoConnect = sp.getBoolean(KEY_AUTO_CONNECT_PROXY, false)
         val checkOnly = sp.getBoolean(KEY_PROXY_CHECK_ONLY, false)
 
         val active = decodeProfile(activeJson) ?: ProxyProfile()
@@ -598,6 +598,48 @@ object AppProxyEngine {
         com.example.service.FloatingOverlayManager.notifyProxyStateChanged(appCtx)
     }
 
+    suspend fun stopAndAwaitClear(context: Context) {
+        val appCtx = context.applicationContext
+        val done = CompletableDeferred<Unit>()
+        synchronized(this) {
+            com.example.service.FbLiteVpnService.stop(appCtx)
+            stopInternal(clearPrefsFlag = true, context = appCtx)
+            clearWebViewProxyOverride(appCtx) {
+                if (!done.isCompleted) done.complete(Unit)
+            }
+            val restoredProfile = savedConfiguredActiveProfile.takeIf { it.isValid }
+            if (restoredProfile != null) {
+                currentActiveProfile = restoredProfile
+            }
+            _runtimeState.update {
+                it.copy(
+                    isEnabled = false,
+                    isConnected = false,
+                    isVpnActive = false,
+                    isAutoResolving = false,
+                    localPort = 0,
+                    activeConnections = 0,
+                    exitIp = "",
+                    exitCountry = "",
+                    exitCountryName = "",
+                    exitFlag = "",
+                    targetCountryLabel = "",
+                    latencyMs = 0L,
+                    statusText = "Disconnected",
+                    activeProfile = restoredProfile ?: it.activeProfile
+                )
+            }
+            com.example.service.FloatingOverlayManager.notifyProxyStateChanged(appCtx)
+        }
+        withTimeoutOrNull(850L) { done.await() }
+    }
+
+    fun clearWebViewProxyOverrideIfDisconnected(context: Context) {
+        if (!_runtimeState.value.isConnected) {
+            clearWebViewProxyOverride(context.applicationContext)
+        }
+    }
+
     private fun stopInternal(clearPrefsFlag: Boolean, context: Context? = null) {
         try { autoResolveJob?.cancel() } catch (_: Exception) {}
         autoResolveJob = null
@@ -725,16 +767,25 @@ object AppProxyEngine {
         withTimeoutOrNull(850L) { done.await() }
     }
 
-    private fun clearWebViewProxyOverride(context: Context) {
+    private fun clearWebViewProxyOverride(context: Context, onCleared: (() -> Unit)? = null) {
         try {
-            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) return
+            if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+                onCleared?.invoke()
+                return
+            }
             val executor = ContextCompat.getMainExecutor(context)
             executor.execute {
                 try {
-                    ProxyController.getInstance().clearProxyOverride(executor) { }
-                } catch (_: Throwable) {}
+                    ProxyController.getInstance().clearProxyOverride(executor) {
+                        onCleared?.invoke()
+                    }
+                } catch (_: Throwable) {
+                    onCleared?.invoke()
+                }
             }
-        } catch (_: Throwable) {}
+        } catch (_: Throwable) {
+            onCleared?.invoke()
+        }
     }
 
     fun getJavaNetProxy(isRcOrFirebaseTraffic: Boolean = false): Proxy? {

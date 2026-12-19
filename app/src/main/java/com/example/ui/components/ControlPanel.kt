@@ -56,7 +56,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.runtime.getValue
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.CountryDialCodeHelper
+import com.example.data.MusicPlayerEngine
 import com.example.data.NumberApiProvider
 import com.example.data.Z
 import com.example.ui.theme.BrandAmber
@@ -107,7 +110,9 @@ fun ControlPanel(
     onSaveClick: () -> Unit,
     onViewSheetClick: () -> Unit,
     onToggleTheme: () -> Unit,
-    onHubLabelClick: () -> Unit
+    onHubLabelClick: () -> Unit,
+    onOpenMusicPlayer: () -> Unit = {},
+    onPickMusicFiles: () -> Unit = {}
 ) {
     val palette = LocalRcPalette.current
     val focusManager = LocalFocusManager.current
@@ -128,14 +133,20 @@ fun ControlPanel(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 42.dp),
-            verticalAlignment = Alignment.CenterVertically
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Text(
                 text = Z.APP_TITLE,
                 color = palette.accentCyan,
                 fontSize = 18.sp,
                 fontWeight = FontWeight.Bold,
+                maxLines = 1,
                 modifier = Modifier.weight(1f)
+            )
+            TopHeaderMusicSlot(
+                onOpenMusicPlayer = onOpenMusicPlayer,
+                onPickMusicFiles = onPickMusicFiles
             )
             IconButton(
                 onClick = onBackOrRefresh,
@@ -542,4 +553,24 @@ private fun ActionPill(
             textAlign = TextAlign.Center
         )
     }
+}
+
+@Composable
+private fun TopHeaderMusicSlot(
+    onOpenMusicPlayer: () -> Unit,
+    onPickMusicFiles: () -> Unit
+) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val musicState by MusicPlayerEngine.state.collectAsStateWithLifecycle()
+    val thumbnails by MusicPlayerEngine.thumbnails.collectAsStateWithLifecycle()
+    val currentThumb = musicState.currentTrack?.let { thumbnails[it.id] }
+
+    HeaderMusicMiniPill(
+        musicState = musicState,
+        thumbnail = currentThumb,
+        onOpenPlayer = onOpenMusicPlayer,
+        onTogglePlay = { MusicPlayerEngine.togglePlayPause(context) },
+        onNextTrack = { MusicPlayerEngine.playNext(context) },
+        onMusicUpClick = onPickMusicFiles
+    )
 }

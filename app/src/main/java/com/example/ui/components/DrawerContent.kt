@@ -73,6 +73,8 @@ import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.MusicPlayerEngine
 import com.example.data.NumberApiProvider
 import com.example.data.ProxyRuntimeState
 import com.example.data.Z
@@ -122,7 +124,9 @@ fun RcDrawerContent(
     onToggleBubbleAutoLite: (Boolean) -> Unit = {},
     onToggleBubbleProxy: (Boolean) -> Unit = {},
     onOpenPermissionManager: () -> Unit = {},
-    onOpenWallet: () -> Unit = {}
+    onOpenWallet: () -> Unit = {},
+    onPickMusicFiles: () -> Unit = {},
+    onOpenMusicPlayer: () -> Unit = {}
 ) {
     val palette = LocalRcPalette.current
     val context = LocalContext.current
@@ -156,6 +160,12 @@ fun RcDrawerContent(
                 .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalArrangement = Arrangement.spacedBy(5.dp)
         ) {
+            // 0. MENU TOP MUSIC PLAYER (Thumbnail + Animated Wave + Music Up)
+            DrawerMusicSlot(
+                onPickMusicFiles = onPickMusicFiles,
+                onOpenMusicPlayer = onOpenMusicPlayer
+            )
+
             // 1. COMPACT HERO HEADER + LIVE PROXY IP STRIP
             Box(
                 modifier = Modifier
@@ -1076,4 +1086,24 @@ private fun CompactBubbleChip(
             }
         }
     }
+}
+
+@Composable
+private fun DrawerMusicSlot(
+    onPickMusicFiles: () -> Unit,
+    onOpenMusicPlayer: () -> Unit
+) {
+    val context = LocalContext.current
+    val musicState by MusicPlayerEngine.state.collectAsStateWithLifecycle()
+    val thumbnails by MusicPlayerEngine.thumbnails.collectAsStateWithLifecycle()
+
+    DrawerMusicPlayerCard(
+        musicState = musicState,
+        thumbnails = thumbnails,
+        onMusicUpClick = onPickMusicFiles,
+        onTogglePlayPause = { MusicPlayerEngine.togglePlayPause(context) },
+        onNext = { MusicPlayerEngine.playNext(context) },
+        onPrevious = { MusicPlayerEngine.playPrevious(context) },
+        onOpenPlaylistDialog = onOpenMusicPlayer
+    )
 }

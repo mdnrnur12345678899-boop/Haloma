@@ -131,6 +131,7 @@ import com.example.data.CheckerProfileManager
 import com.example.data.DeviceIdentityManager
 import com.example.data.IntegrityGuard
 import com.example.data.LinkGuard
+import com.example.data.MusicPlayerEngine
 import com.example.data.NoticeItem
 import com.example.data.NoticeManager
 import com.example.data.OtpManager
@@ -204,6 +205,13 @@ class MainActivity : ComponentActivity() {
             }
         }
 
+    private val musicPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                MusicPlayerEngine.addTracks(this, uris, autoPlayFirstAdded = true)
+            }
+        }
+
     private val createCsvLauncher =
         registerForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
             val data = pendingCsvExportData
@@ -237,6 +245,7 @@ class MainActivity : ComponentActivity() {
             android.os.Process.killProcess(android.os.Process.myPid())
             Runtime.getRuntime().halt(1)
         }
+        MusicPlayerEngine.init(this)
         val initialDark = isDark
         enableEdgeToEdge(
             statusBarStyle = if (initialDark) {
@@ -307,6 +316,13 @@ class MainActivity : ComponentActivity() {
                             customPpFolderPickerLauncher.launch(null)
                         } catch (_: Exception) {
                             viewModel.showToast("❌ ফাইল ম্যানেজার খোলা যায়নি!")
+                        }
+                    },
+                    onPickMusicFiles = {
+                        try {
+                            musicPickerLauncher.launch(arrayOf("audio/*", "video/*"))
+                        } catch (_: Exception) {
+                            viewModel.showToast("❌ মিউজিক/ভিডিও ফাইল পিকার খোলা যায়নি!")
                         }
                     }
                 )
@@ -564,7 +580,8 @@ fun RcCreateFbApp(
     noticeError: String,
     onRequestFileChooser: (ValueCallback<Array<Uri>>?) -> Boolean,
     onExportCsv: (String) -> Unit,
-    onPickCustomPpFolder: () -> Unit
+    onPickCustomPpFolder: () -> Unit,
+    onPickMusicFiles: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val palette = LocalRcPalette.current
@@ -620,7 +637,7 @@ fun RcCreateFbApp(
 
     fun wakeAllActiveAutomations(uiState: com.example.viewmodel.MainUiState) {
         mainWebView?.wakeForBackground()
-        if (uiState.isFbAutomationFlowActive) {
+        if (uiState.isFbAutomationFlowActive || uiState.isMbasicAutomationFlowActive) {
             mainWebView?.evaluateJavascript("if(window.fbAutoPulse){window.fbAutoPulse();}", null)
         }
         if (uiState.isTwoFaTabOpen) {
@@ -688,6 +705,7 @@ fun RcCreateFbApp(
             while (isActive && isAppInBackground) {
                 val snapshot = viewModel.uiState.value
                 val hasActiveWork = snapshot.isFbAutomationFlowActive ||
+                    snapshot.isMbasicAutomationFlowActive ||
                     snapshot.isTwoFaTabOpen ||
                     snapshot.isAutoPpTabOpen ||
                     snapshot.isVerifyingNumber ||
@@ -803,7 +821,7 @@ fun RcCreateFbApp(
                     mainWebView?.settings?.userAgentString = cmd.ua
                 }
                 is WebCommand.ApplyFbLocale -> {
-                    applyFacebookLocaleCookies(cmd.locale, flushAsync = false)
+                    applyFacebookLocaleCookies(cmd.locale, flushAsync = true)
                     if (cmd.reloadCurrent) {
                         val current = mainWebView?.url
                         val liveState = viewModel.uiState.value
@@ -1200,6 +1218,14 @@ fun RcCreateFbApp(
                 onOpenWallet = {
                     scope.launch { drawerState.close() }
                     viewModel.openDialog(ActiveDialog.Wallet)
+                },
+                onPickMusicFiles = {
+                    scope.launch { drawerState.close() }
+                    onPickMusicFiles()
+                },
+                onOpenMusicPlayer = {
+                    scope.launch { drawerState.close() }
+                    viewModel.openDialog(ActiveDialog.MusicPlayer)
                 }
             )
             }
@@ -1274,7 +1300,9 @@ fun RcCreateFbApp(
                             LinkGuard.openChannelUrl(context, state.telegramChannelUrl)
                         }
                     }
-                }
+                },
+                onOpenMusicPlayer = remember(viewModel) { { viewModel.openDialog(ActiveDialog.MusicPlayer) } },
+                onPickMusicFiles = onPickMusicFiles
             )
 
             // Embedded WebView Area + Hidden Background Checker Browsers + 2FA Overlay Tab
@@ -1550,6 +1578,9 @@ fun RcCreateFbApp(
                                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                                             setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
                                         }
+                                        setLayerType(View.LAYER_TYPE_HARDWARE, null)
+                                        isNestedScrollingEnabled = true
+                                        overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
                                         setBackgroundColor(
                                             if (initState.isDarkTheme) 0xFF0D0F14.toInt()
                                             else 0xFFF1F5F9.toInt()
@@ -1644,17 +1675,34 @@ fun RcCreateFbApp(
                                                 super.onReceivedError(view, request, error)
                                                 if (request?.isForMainFrame == true) {
                                                     val reqUrl = request.url?.toString().orEmpty()
+                                                    val errCode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) error?.errorCode ?: 0 else 0
+                                                    val errDesc = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) error?.description?.toString().orEmpty() else ""
                                                     if (reqUrl.startsWith("intent://", ignoreCase = true) ||
-                                                        error?.errorCode == ERROR_UNSUPPORTED_SCHEME
+                                                        errCode == ERROR_UNSUPPORTED_SCHEME
                                                     ) {
                                                         val liveState = viewModel.uiState.value
                                                         val fallbackUrl = if (liveState.isFbAutomationFlowActive) {
                                                             Z.FACEBOOK_EXACT_REG_URL
+                                                        } else if (liveState.isMbasicAutomationFlowActive) {
+                                                            Z.FACEBOOK_MBASIC_URL
                                                         } else {
                                                             "${Z.FACEBOOK_MOBILE_URL}?locale=${liveState.fbLocale}"
                                                         }
                                                         view?.stopLoading()
                                                         view?.loadUrl(fallbackUrl)
+                                                    } else if (
+                                                        (errCode == ERROR_PROXY_AUTHENTICATION ||
+                                                            errDesc.contains("PROXY", ignoreCase = true) ||
+                                                            errDesc.contains("ERR_CONNECTION_REFUSED", ignoreCase = true)) &&
+                                                        !AppProxyEngine.runtimeState.value.isConnected &&
+                                                        reqUrl.startsWith("http", ignoreCase = true) &&
+                                                        mainCrashCount == 0
+                                                    ) {
+                                                        mainCrashCount = 1
+                                                        AppProxyEngine.clearWebViewProxyOverrideIfDisconnected(ctx)
+                                                        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                                                            view?.loadUrl(reqUrl)
+                                                        }, 180L)
                                                     }
                                                 }
                                             }
@@ -1663,6 +1711,8 @@ fun RcCreateFbApp(
                                                 super.onPageCommitVisible(view, url)
                                                 viewModel.checkCookiesForFirstUid(readMergedFacebookCookies())
                                                 if (!url.isNullOrBlank() && url != "about:blank") {
+                                                    mainCrashCount = 0
+                                                    view?.setBackgroundColor(android.graphics.Color.WHITE)
                                                     view?.evaluateJavascript(DeviceIdentityManager.buildWebRtcBlockScript(), null)
                                                     val spoofJs = viewModel.getCurrentDeviceSpoofScript()
                                                     if (spoofJs.isNotEmpty()) {
@@ -1677,6 +1727,7 @@ fun RcCreateFbApp(
                                                 if (!url.isNullOrBlank() && url != "about:blank") {
                                                     lastMainUrl = url
                                                     mainCrashCount = 0
+                                                    view?.setBackgroundColor(android.graphics.Color.WHITE)
                                                     view?.evaluateJavascript(DeviceIdentityManager.buildWebRtcBlockScript(), null)
                                                     val spoofJs = viewModel.getCurrentDeviceSpoofScript()
                                                     if (spoofJs.isNotEmpty()) {
@@ -1700,15 +1751,11 @@ fun RcCreateFbApp(
                                                 } catch (_: Throwable) {}
                                                 if (mainWebView === view) mainWebView = null
                                                 mainCrashCount++
-                                                if (mainCrashCount <= 2) {
-                                                    val backoffMs = 800L * mainCrashCount
-                                                    android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
-                                                        mainWebViewGen++
-                                                    }, backoffMs)
-                                                } else {
-                                                    mountMainWebView = false
-                                                    viewModel.showToast("⚠️ WebView রেন্ডারার রিস্টার্ট প্রয়োজন, FB বাটনে ট্যাপ করুন")
-                                                }
+                                                val backoffMs = 400L * mainCrashCount.coerceAtMost(4)
+                                                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                                                    mountMainWebView = true
+                                                    mainWebViewGen++
+                                                }, backoffMs)
                                                 return true
                                             }
                                         }
@@ -1740,7 +1787,7 @@ fun RcCreateFbApp(
                                                 setAcceptCookie(true)
                                                 setAcceptThirdPartyCookies(wv, true)
                                             }
-                                            applyFacebookLocaleCookies(initState.fbLocale, flushAsync = false)
+                                            applyFacebookLocaleCookies(initState.fbLocale, flushAsync = true)
                                             AppProxyEngine.reapplyWebViewOverrideIfActive(ctx)
                                         } catch (_: Throwable) {}
                                         loadUrl(initialUrl)
@@ -1980,7 +2027,8 @@ fun RcCreateFbApp(
         },
         onSubmitWithdraw = { method, account, amountText ->
             viewModel.submitWalletWithdraw(method, account, amountText)
-        }
+        },
+        onPickMusicFiles = onPickMusicFiles
         )
     }
 
@@ -2394,6 +2442,11 @@ class TwoFaBridge(
     @JavascriptInterface
     fun onKeyFound(secretKey: String) {
         mainHandler.post { viewModel.handleTwoFaKeyExtracted(secretKey) }
+    }
+
+    @JavascriptInterface
+    fun getGeneratedTotp(secretOrEmpty: String): String {
+        return viewModel.getTotpFor2FaBridge(secretOrEmpty)
     }
 
     @JavascriptInterface

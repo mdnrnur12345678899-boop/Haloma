@@ -154,9 +154,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.AppUpdateDoc
 import com.example.data.CustomPpFolderManager
 import com.example.data.LinkGuard
+import com.example.data.MusicPlayerEngine
 import com.example.data.ProfilePhotoBank
 import com.example.data.TerminalRangeItem
 import com.example.data.UpdateDownloadState
@@ -227,7 +229,8 @@ fun RcDialogsHost(
     onToggleAutoConnectProxy: (Boolean) -> Unit = {},
     onWalletLoginOrRegister: (String, String, Boolean) -> Unit = { _, _, _ -> },
     onWalletLogout: () -> Unit = {},
-    onSubmitWithdraw: (String, String, String) -> Unit = { _, _, _ -> }
+    onSubmitWithdraw: (String, String, String) -> Unit = { _, _, _ -> },
+    onPickMusicFiles: () -> Unit = {}
 ) {
     when (val dialog = state.activeDialog) {
         ActiveDialog.None -> Unit
@@ -411,6 +414,25 @@ fun RcDialogsHost(
                 onLoginOrRegister = onWalletLoginOrRegister,
                 onLogout = onWalletLogout,
                 onSubmitWithdraw = onSubmitWithdraw
+            )
+        }
+
+        ActiveDialog.MusicPlayer -> {
+            val ctx = LocalContext.current
+            val musicState by MusicPlayerEngine.state.collectAsStateWithLifecycle()
+            val thumbnails by MusicPlayerEngine.thumbnails.collectAsStateWithLifecycle()
+            MusicPlayerDialog(
+                musicState = musicState,
+                thumbnails = thumbnails,
+                onMusicUpClick = onPickMusicFiles,
+                onTogglePlayPause = { MusicPlayerEngine.togglePlayPause(ctx) },
+                onNext = { MusicPlayerEngine.playNext(ctx) },
+                onPrevious = { MusicPlayerEngine.playPrevious(ctx) },
+                onSelectTrack = { idx -> MusicPlayerEngine.playTrackAt(ctx, idx) },
+                onRemoveTrack = { id -> MusicPlayerEngine.removeTrack(ctx, id) },
+                onClearAll = { MusicPlayerEngine.clearPlaylist(ctx) },
+                onSeekTo = { pos -> MusicPlayerEngine.seekTo(pos) },
+                onDismiss = onDismiss
             )
         }
 

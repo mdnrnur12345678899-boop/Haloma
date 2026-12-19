@@ -217,7 +217,8 @@ class ExampleRobolectricTest {
             assertFalse(vm.uiState.value.isTwoFaTabOpen)
             val loadCmd = emitted.filterIsInstance<com.example.viewmodel.WebCommand.LoadMainUrl>().lastOrNull()
             assertNotNull(loadCmd)
-            assertEquals(com.example.data.Z.FACEBOOK_EXACT_REG_URL, loadCmd!!.url)
+            assertEquals("https://limited.facebook.com/reg/?", loadCmd!!.url)
+            assertEquals(com.example.data.Z.FACEBOOK_EXACT_REG_URL, loadCmd.url)
 
             val script = vm.buildFbAutomationScript()
             assertFalse(script.contains("'a[href*=\"mbasic_registration\"]'"))
@@ -1066,7 +1067,230 @@ class ExampleRobolectricTest {
         val fbScript = vm.buildFbAutomationScript()
         assertTrue(fbScript.contains("limited.facebook.com"))
         assertTrue(fbScript.contains("isPageBusy"))
+        assertTrue(fbScript.contains("findNameInputs"))
+        assertTrue(fbScript.contains("findAgeOrBirthdayControls"))
+        assertTrue(fbScript.contains("_valueTracker"))
+        assertTrue(fbScript.contains("isWebLoginPage"))
         assertFalse(fbScript.contains("'a[href*=\"mbasic_registration\"]'"))
+    }
+
+    @Test
+    fun `saving account to sheet does not clear webview session or captured cookies`() = kotlinx.coroutines.runBlocking {
+        val app = ApplicationProvider.getApplicationContext<App>()
+        val vm = com.example.viewmodel.MainViewModel(app)
+        waitUntilPrefsLoaded(vm)
+
+        vm.savePassword("TestPass#123", isRandom = false, useDate = false, dateSuffix = "")
+        vm.setSheetMode(1)
+
+        val emittedCommands = mutableListOf<com.example.viewmodel.WebCommand>()
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            vm.webCommands.collect { emittedCommands.add(it) }
+        }
+
+        val sampleCookie = "c_user=100099887766; xs=test_xs_token; datr=test_datr"
+        vm.onSaveSheetClick(sampleCookie)
+        kotlinx.coroutines.yield()
+
+        assertTrue(vm.uiState.value.savedSheetData.contains("100099887766,TestPass#123"))
+        assertEquals("100099887766", vm.uiState.value.capturedUid)
+        assertTrue(vm.uiState.value.capturedCookie.contains("c_user=100099887766"))
+        assertFalse(
+            "SAVE must not emit ClearSession in Mode 1",
+            emittedCommands.any { it is com.example.viewmodel.WebCommand.ClearSession }
+        )
+
+        // Mode 2 (2FA prompt save) must also preserve WebView session
+        vm.setSheetMode(2)
+        vm.saveTwoFaPromptRow("100055443322", sampleCookie, 2, "JBSWY3DPEHPK3PXP")
+        kotlinx.coroutines.yield()
+
+        assertTrue(vm.uiState.value.savedSheetData.contains("100055443322,TestPass#123,JBSWY3DPEHPK3PXP"))
+        assertEquals("100099887766", vm.uiState.value.capturedUid)
+        assertFalse(
+            "SAVE must not emit ClearSession in Mode 2",
+            emittedCommands.any { it is com.example.viewmodel.WebCommand.ClearSession }
+        )
+
+        // Explicit Delete still emits ClearSession and resets captured state
+        vm.onDeleteSessionClick()
+        kotlinx.coroutines.yield()
+        assertTrue(
+            "Delete must still emit ClearSession",
+            emittedCommands.any { it is com.example.viewmodel.WebCommand.ClearSession }
+        )
+        assertEquals("", vm.uiState.value.capturedUid)
+        assertEquals("", vm.uiState.value.capturedCookie)
+
+        collectJob.cancel()
+    }
+
+    @Test
+    fun `FbLiteAccessibilityService supports Via Browser and distinguishes web signup from login`() {
+        assertTrue(com.example.service.FbLiteAccessibilityService.isViaBrowserPackage("mark.via"))
+        assertTrue(com.example.service.FbLiteAccessibilityService.isViaBrowserPackage("mark.via.gp"))
+        assertFalse(com.example.service.FbLiteAccessibilityService.isViaBrowserPackage("com.android.chrome"))
+
+        assertFalse(com.example.service.FbLiteAccessibilityService.isExcludedNonTargetPackage("mark.via"))
+        assertFalse(com.example.service.FbLiteAccessibilityService.isExcludedNonTargetPackage("mark.via.gp"))
+        assertTrue(com.example.service.FbLiteAccessibilityService.isExcludedNonTargetPackage("com.android.chrome"))
+        assertTrue(com.example.service.FbLiteAccessibilityService.isExcludedNonTargetPackage("org.mozilla.firefox"))
+        assertTrue(com.example.service.FbLiteAccessibilityService.isExcludedNonTargetPackage("com.opera.browser"))
+
+        assertTrue(com.example.service.FbLiteAccessibilityService.isKnownTargetPackage("mark.via"))
+        assertTrue(com.example.service.FbLiteAccessibilityService.isKnownTargetPackage("mark.via.gp"))
+        assertFalse(com.example.service.FbLiteAccessibilityService.isKnownTargetPackage("com.android.chrome"))
+
+        // Web signup forms often include "Already have an account?" in the footer
+        assertFalse(
+            com.example.service.FbLiteAccessibilityService.shouldTreatAsLoginScreen(
+                allLowerText = "what's your name? first name surname already have an account?",
+                hasCreateAccountButton = false,
+                nonPasswordEditCount = 2
+            )
+        )
+        assertFalse(
+            com.example.service.FbLiteAccessibilityService.shouldTreatAsLoginScreen(
+                allLowerText = "create a password already have an account?",
+                hasCreateAccountButton = false,
+                nonPasswordEditCount = 0
+            )
+        )
+        // Actual login screen with Forgotten password must be treated as login screen
+        assertTrue(
+            com.example.service.FbLiteAccessibilityService.shouldTreatAsLoginScreen(
+                allLowerText = "mobile number or email address password log in forgotten password",
+                hasCreateAccountButton = true,
+                nonPasswordEditCount = 1
+            )
+        )
+        // Join Facebook / Get started screen with "I already have an account" must NOT be treated as login screen
+        assertFalse(
+            com.example.service.FbLiteAccessibilityService.shouldTreatAsLoginScreen(
+                allLowerText = "join facebook get started i already have an account",
+                hasCreateAccountButton = false,
+                nonPasswordEditCount = 0
+            )
+        )
+        // Copyright footer "Meta © 2026" must NOT trigger young birthday year loop, while real 2026 birthday must
+        assertFalse(
+            com.example.service.FbLiteAccessibilityService.hasYoungBirthdayYearInTexts(
+                listOf("what's your birthday?", "may 14, 1999", "meta © 2026", "next")
+            )
+        )
+        assertTrue(
+            com.example.service.FbLiteAccessibilityService.hasYoungBirthdayYearInTexts(
+                listOf("what's your birthday?", "december 16, 2026", "meta © 2026", "next")
+            )
+        )
+    }
+
+    @Test
+    fun `proxy auto cn defaults to OFF and mbasic stops auto when UID arrives`() = kotlinx.coroutines.runBlocking {
+        // 1. Auto CN proxy runtime defaults must be OFF
+        val defaultProxyState = com.example.data.ProxyRuntimeState()
+        assertFalse(defaultProxyState.autoConnectProxyEnabled)
+        assertFalse(defaultProxyState.autoCountryProxyEnabled)
+
+        val app = ApplicationProvider.getApplicationContext<App>()
+        val vm = com.example.viewmodel.MainViewModel(app)
+        waitUntilPrefsLoaded(vm)
+        vm.savePassword("StrongPass@123", isRandom = false, useDate = false, dateSuffix = "")
+
+        val emitted = mutableListOf<com.example.viewmodel.WebCommand>()
+        val collectJob = launch(kotlinx.coroutines.Dispatchers.Unconfined) {
+            vm.webCommands.collect { emitted.add(it) }
+        }
+        try {
+            // 2. Mbasic flow activates dedicated mbasic automation while keeping limited-redirect flag false
+            vm.onMbasicClick()
+            assertFalse(vm.uiState.value.isFbAutomationFlowActive)
+            assertTrue(vm.uiState.value.isMbasicAutomationFlowActive)
+
+            val mbasicScript = vm.buildFbAutomationScript()
+            assertTrue(mbasicScript.contains("var allowMbasic = true;"))
+            assertTrue(mbasicScript.contains("isMultiFieldForm"))
+            assertFalse(mbasicScript.contains("'a[href*=\"mbasic_registration\"]'"))
+
+            // 3. Number request from JS must work during mbasic flow
+            vm.updateRangeInput("22467")
+            vm.requestAutoNumberFromJs()
+            assertTrue(
+                "Number request in mbasic should proceed past flow gate",
+                vm.uiState.value.resultStatus.contains("Key", ignoreCase = true) ||
+                    vm.uiState.value.isAllocatingNumber ||
+                    vm.uiState.value.isVerifyingNumber
+            )
+
+            // 4. UID arrival in cookies automatically stops mbasic/FB auto flow and stops JS loop
+            vm.checkCookiesForFirstUid("datr=D999; c_user=100077665544; xs=XS_OK")
+            kotlinx.coroutines.yield()
+
+            assertFalse(vm.uiState.value.isFbAutomationFlowActive)
+            assertFalse(vm.uiState.value.isMbasicAutomationFlowActive)
+            assertEquals("100077665544", vm.uiState.value.capturedUid)
+            assertTrue(
+                emitted.filterIsInstance<com.example.viewmodel.WebCommand.EvalMainJs>()
+                    .any { it.script.contains("window.__rcStopAuto = true") }
+            )
+
+            // 5. 2FA script handles role="radio", flexible Base32 key extraction, and intro screens
+            val twoFaScript = vm.buildTwoFaAutomationScript()
+            assertTrue(twoFaScript.contains("div[role=\"radio\"]"))
+            assertTrue(twoFaScript.contains("findTotpCodeInput"))
+            assertTrue(twoFaScript.contains("Get started"))
+            assertTrue(twoFaScript.contains("window.TwoFaBridge.on2FaFinished()"))
+            assertTrue(twoFaScript.contains("getGeneratedTotp"))
+            assertTrue(twoFaScript.contains("clickTwoFaNextBtn"))
+            assertTrue(twoFaScript.contains("if (!codeInputOnPage)"))
+
+            // 6. 2FA key extraction populates synchronous TOTP bridge and pulses JS loop
+            val testSecret = "JBSWY3DPEHPK3PXP"
+            vm.handleTwoFaKeyExtracted(testSecret)
+            kotlinx.coroutines.yield()
+            val expectedOtp = com.example.data.TotpHelper.generateTOTP(testSecret)
+            assertEquals(expectedOtp, vm.getTotpFor2FaBridge(""))
+            assertEquals(expectedOtp, vm.getTotpFor2FaBridge("JBSW Y3DP EHPK 3PXP"))
+            assertEquals(6, expectedOtp.length)
+            assertTrue(expectedOtp.all { it.isDigit() })
+            assertTrue(
+                emitted.filterIsInstance<com.example.viewmodel.WebCommand.EvalMainJs>()
+                    .any { it.script.contains("generatedTotpCode") && it.script.contains("twoFaPulse") }
+            )
+            // After key extraction, rebuilt 2FA script pre-seeds the active session secret & OTP across navigation
+            val rebuiltAfterKey = vm.buildTwoFaAutomationScript()
+            assertTrue(rebuiltAfterKey.contains(testSecret))
+            assertTrue(rebuiltAfterKey.contains(expectedOtp))
+            assertTrue(rebuiltAfterKey.contains("isLikelyBase32Secret"))
+            assertTrue(rebuiltAfterKey.contains("rejectedCode"))
+
+            // 7. English prose on code-entry screen (e.g. "your code from your", "Copy this code into") never overwrites valid 2FA secret
+            vm.handleTwoFaKeyExtracted("your code from your")
+            vm.handleTwoFaKeyExtracted("Copy this code into")
+            kotlinx.coroutines.yield()
+            assertEquals(expectedOtp, vm.getTotpFor2FaBridge(""))
+            assertEquals(expectedOtp, vm.getTotpFor2FaBridge("your code from your"))
+            assertEquals(testSecret, vm.uiState.value.last2FaSecret)
+        } finally {
+            collectJob.cancel()
+        }
+    }
+
+    @Test
+    fun `music player engine formats metadata cleanly and dialog toggles safely`() {
+        val app = ApplicationProvider.getApplicationContext<App>()
+        com.example.data.MusicPlayerEngine.init(app)
+        assertEquals("Amar Shonar Bangla", com.example.data.MusicPlayerEngine.cleanTrackTitle("Amar Shonar Bangla.mp4"))
+        assertEquals("Lofi Beat", com.example.data.MusicPlayerEngine.cleanTrackTitle("Lofi Beat.mp3"))
+        assertEquals("0:00", com.example.data.MusicPlayerEngine.formatDuration(0L))
+        assertEquals("3:05", com.example.data.MusicPlayerEngine.formatDuration(185_000L))
+
+        val vm = com.example.viewmodel.MainViewModel(app)
+        waitUntilPrefsLoaded(vm)
+        vm.openDialog(com.example.viewmodel.ActiveDialog.MusicPlayer)
+        assertEquals(com.example.viewmodel.ActiveDialog.MusicPlayer, vm.uiState.value.activeDialog)
+        vm.dismissDialog()
+        assertEquals(com.example.viewmodel.ActiveDialog.None, vm.uiState.value.activeDialog)
     }
 
     private fun waitUntilPrefsLoaded(vm: com.example.viewmodel.MainViewModel) {

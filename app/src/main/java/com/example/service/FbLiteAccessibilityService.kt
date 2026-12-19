@@ -73,6 +73,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
     private var lastStageKey: String = ""
     private var lastActionAtMs: Long = 0L
     private var lastTextFillAtMs: Long = 0L
+    private var textFillAttemptCount: Int = 0
     private var lastBirthdayScrollAtMs: Long = 0L
 
     private val pulseRunnable = object : Runnable {
@@ -203,6 +204,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
         lastStageKey = ""
         lastActionAtMs = 0L
         lastTextFillAtMs = 0L
+        textFillAttemptCount = 0
         lastBirthdayScrollAtMs = 0L
 
         _isAutomationRunning.value = true
@@ -210,7 +212,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
         FloatingOverlayManager.notifyAutoLiteStateChanged(this)
         startOtpCollector()
         startPulseLoop()
-        showToast("🚀 Auto Create Started! (FB / Messenger / Clone)")
+        showToast("🚀 Auto Create Started! (FB / Messenger / Via / Clone)")
         evaluateCurrentScreen()
     }
 
@@ -399,8 +401,8 @@ class FbLiteAccessibilityService : AccessibilityService() {
             return
         }
 
-        val nodes = collectAllNodes(root)
-        if (nodes.isEmpty()) {
+        val rawNodes = collectAllNodes(root)
+        if (rawNodes.isEmpty()) {
             hidePhoneShieldIfActive()
             return
         }
@@ -408,13 +410,24 @@ class FbLiteAccessibilityService : AccessibilityService() {
         // 1. Handle Android Permission Controller dialogs when triggered by target app
         if (isPermissionPackage(pkg)) {
             hidePhoneShieldIfActive()
-            handlePermissionDialog(nodes)
+            handlePermissionDialog(rawNodes)
+            return
+        }
+
+        val isViaBrowser = isViaBrowserPackage(pkg)
+        val nodes = if (isViaBrowser) {
+            scopeBrowserNodes(rawNodes)
+        } else {
+            rawNodes
+        }
+        if (nodes.isEmpty()) {
+            hidePhoneShieldIfActive()
             return
         }
 
         val allLowerText = buildScreenTextBlob(nodes)
 
-        // Automate inside FB Lite, Official FB, Messenger, Messenger Lite, Clone Apps, or system DatePicker dialogs
+        // Automate inside FB Lite, Official FB, Messenger, Messenger Lite, Via Browser, Clone Apps, or system dialogs
         val isKnownTarget = isKnownTargetPackage(pkg) || pkg == "android" ||
             (activeClonePackage.isNotEmpty() && pkg == activeClonePackage)
         if (!isKnownTarget) {
@@ -436,6 +449,16 @@ class FbLiteAccessibilityService : AccessibilityService() {
             hidePhoneShieldIfActive()
             return
         }
+        val hasProgressFlag = sessionNameFirstFilled || sessionBirthdayDone ||
+            sessionGenderSelected || sessionPhoneFilled || sessionFilledPassword
+        if (isViaBrowser &&
+            !looksLikeMetaTargetScreen(allLowerText) &&
+            !looksLikeBrowserPickerOrDialog(nodes) &&
+            !hasProgressFlag
+        ) {
+            hidePhoneShieldIfActive()
+            return
+        }
         val sp = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         val liveGender = (sp.getString(KEY_AUTO_CREATE_GENDER, sessionGender) ?: sessionGender).lowercase()
         sessionGender = if (liveGender == "female") "female" else "male"
@@ -447,11 +470,22 @@ class FbLiteAccessibilityService : AccessibilityService() {
         }
         if (livePass.isNotEmpty()) sessionPassword = livePass
 
-        val looksLikeLoginScreen = containsAny(allLowerText, LOGIN_EXCLUDE_KEYWORDS) ||
-            findMatchingButton(nodes, CREATE_ACCOUNT_TEXTS) != null
+        val looksLikeLoginScreen = computeLooksLikeLoginScreen(
+            allLowerText = allLowerText,
+            nodes = nodes,
+            nonPasswordEditCount = nonPasswordEdits.size
+        )
 
-        // 2. DatePicker / Wheel dialog
+        // 2. DatePicker / Wheel dialog / Calendar DatePickerDialog or Web <select> Year/Month/Day dropdown popup
         if (handleBirthdayPickerIfVisible(nodes, editFields, allLowerText, now)) {
+            hidePhoneShieldIfActive()
+            return
+        }
+        if (handleYearDropdownPopupIfVisible(nodes, now)) {
+            hidePhoneShieldIfActive()
+            return
+        }
+        if (isViaBrowser && handleMonthOrDayDropdownIfVisible(nodes, now)) {
             hidePhoneShieldIfActive()
             return
         }
@@ -463,32 +497,38 @@ class FbLiteAccessibilityService : AccessibilityService() {
         }
 
         // 4. Welcome / Login screen -> Tap "Create new account"
-        if (containsAny(allLowerText, CREATE_ACCOUNT_TEXTS)) {
+        if ((looksLikeLoginScreen || editFields.isEmpty()) &&
+            !containsAny(allLowerText, JOIN_SCREEN_KEYWORDS) &&
+            !containsAny(allLowerText, GENDER_SCREEN_KEYWORDS) &&
+            !containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS) &&
+            containsAny(allLowerText, CREATE_ACCOUNT_TEXTS)
+        ) {
             hidePhoneShieldIfActive()
-            val createBtn = findMatchingButton(nodes, CREATE_ACCOUNT_TEXTS)
+            val createBtn = findMatchingButton(nodes, CREATE_ACCOUNT_TEXTS, requireClickableForContains = isViaBrowser)
             if (createBtn != null && canTriggerStage("create_account", 1250L, now)) {
                 markStage("create_account", now)
-                performSmartClick(createBtn)
+                performSmartClick(createBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
 
         // 5. "Join Facebook" / "Join Messenger" screen -> Tap "Get started" (only when no inputs/gender options on screen)
+        val hasExactAgreeOnPage = findMatchingButton(nodes, AGREE_TEXTS, requireClickableForContains = true, exactOnly = true) != null
         if (editFields.isEmpty() &&
+            !hasExactAgreeOnPage &&
             !containsAny(allLowerText, GENDER_SCREEN_KEYWORDS) &&
             !containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS) &&
-            !containsAny(allLowerText, TERMS_SCREEN_KEYWORDS) &&
             !containsAny(allLowerText, SMS_CHANNEL_KEYWORDS) &&
             !allLowerText.contains("whatsapp") &&
             (containsAny(allLowerText, GET_STARTED_TEXTS) || containsAny(allLowerText, JOIN_SCREEN_KEYWORDS))
         ) {
             hidePhoneShieldIfActive()
-            val getStartedBtn = findMatchingButton(nodes, GET_STARTED_TEXTS)
-                ?: findMatchingButton(nodes, CREATE_ACCOUNT_TEXTS)
+            val getStartedBtn = findMatchingButton(nodes, GET_STARTED_TEXTS, requireClickableForContains = false)
+                ?: findMatchingButton(nodes, CREATE_ACCOUNT_TEXTS, requireClickableForContains = false)
                 ?: findStructuralPrimaryButton(nodes, editFields)
             if (getStartedBtn != null && canTriggerStage("get_started", 1250L, now)) {
                 markStage("get_started", now)
-                performSmartClick(getStartedBtn)
+                performSmartClick(getStartedBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
@@ -502,27 +542,28 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 ?: findMatchingButton(nodes, SKIP_ONLY_TEXTS)
             if (notNowBtn != null && canTriggerStage("save_login_not_now", 1300L, now)) {
                 markStage("save_login_not_now", now)
-                performSmartClick(notNowBtn)
+                performSmartClick(notNowBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
 
         // 7. Terms & Policies ("I agree" / "Agree") + Agree Proxy support
+        // IMPORTANT: Must never trigger on signup forms that merely show "By clicking Sign Up, you agree to our Terms..." footer!
         val isExplicitTermsScreen = containsAny(
             allLowerText,
             listOf("agree to facebook", "agree to meta", "terms and policies", "finish signing up")
         )
-        val isTermsScreen = containsAny(allLowerText, TERMS_SCREEN_KEYWORDS)
-        if (isTermsScreen || hasExactButton(nodes, AGREE_TEXTS)) {
+        val hasExactAgreeBtn = findMatchingButton(nodes, AGREE_TEXTS, requireClickableForContains = true, exactOnly = true) != null
+        val isTermsScreen = editFields.isEmpty() &&
+            !looksLikeLoginScreen &&
+            !containsAny(allLowerText, GENDER_SCREEN_KEYWORDS) &&
+            !containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS) &&
+            (hasExactAgreeBtn || isExplicitTermsScreen)
+        if (isTermsScreen) {
             hidePhoneShieldIfActive()
-            val agreeBtn = findMatchingButton(nodes, AGREE_TEXTS)
-                ?: if (isExplicitTermsScreen &&
-                    editFields.isEmpty() &&
-                    !looksLikeLoginScreen &&
-                    !containsAny(allLowerText, GENDER_SCREEN_KEYWORDS) &&
-                    !containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS)
-                ) {
-                    findMatchingButton(nodes, listOf("create account", "continue", "next"))
+            val agreeBtn = findMatchingButton(nodes, AGREE_TEXTS, requireClickableForContains = true)
+                ?: if (isExplicitTermsScreen) {
+                    findMatchingButton(nodes, listOf("create account", "continue", "next"), requireClickableForContains = true)
                 } else null
             if (agreeBtn != null) {
                 val proxyState = com.example.data.AppProxyEngine.runtimeState.value
@@ -534,7 +575,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 }
                 if (canTriggerStage("agree_terms", 1600L, now)) {
                     markStage("agree_terms", now)
-                    performSmartClick(agreeBtn)
+                    performSmartClick(agreeBtn, isBrowserContext = isViaBrowser)
                     return
                 }
             }
@@ -546,7 +587,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
             val skipBtn = findMatchingButton(nodes, SKIP_ONLY_TEXTS + NOT_NOW_TEXTS)
             if (skipBtn != null && canTriggerStage("onboarding_skip", 1300L, now)) {
                 markStage("onboarding_skip", now)
-                performSmartClick(skipBtn)
+                performSmartClick(skipBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
@@ -558,18 +599,43 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 ?: findMatchingButton(nodes, CONTINUE_ALLOW_TEXTS)
             if (btn != null && canTriggerStage("pre_perm", 1200L, now)) {
                 markStage("pre_perm", now)
-                performSmartClick(btn)
+                performSmartClick(btn, isBrowserContext = isViaBrowser)
                 return
             }
         }
 
-        // 10. Create Password Screen (when NOT on login screen!)
+        // 9b. Combined single-page web signup form (e.g., limited.facebook.com/reg/ with Name + Mobile + Birthday + Gender + Password)
+        val combinedFemaleNode = findExactOrPrefixOption(nodes, FEMALE_WORDS)
+        val combinedMaleNode = findExactOrPrefixOption(nodes, MALE_WORDS)
+        val isCombinedWebSignup = !looksLikeLoginScreen && editFields.isNotEmpty() && !containsAny(allLowerText, OTP_SCREEN_KEYWORDS) && (
+            (nonPasswordEdits.size >= 2 && passwordEdits.isNotEmpty()) ||
+                (nonPasswordEdits.isNotEmpty() && passwordEdits.isNotEmpty() &&
+                    (containsAny(allLowerText, NAME_SCREEN_KEYWORDS) || containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS) || (combinedFemaleNode != null && combinedMaleNode != null))) ||
+                (nonPasswordEdits.isNotEmpty() && combinedFemaleNode != null && combinedMaleNode != null)
+            )
+        if (isCombinedWebSignup && handleCombinedWebSignupFormIfPresent(
+                nodes = nodes,
+                editFields = editFields,
+                nonPasswordEdits = nonPasswordEdits,
+                passwordEdits = passwordEdits,
+                allLowerText = allLowerText,
+                femaleNode = combinedFemaleNode,
+                maleNode = combinedMaleNode,
+                isBrowserContext = isViaBrowser,
+                now = now
+            )
+        ) {
+            return
+        }
+
+        // 10. Create Password Screen (when NOT on login screen, and earlier fields on single-page web forms are filled!)
         val passwordField = passwordEdits.firstOrNull()
             ?: if (!looksLikeLoginScreen && containsAny(allLowerText, PASSWORD_SCREEN_KEYWORDS) && nonPasswordEdits.size == 1) {
                 nonPasswordEdits.firstOrNull()
             } else null
 
-        if (passwordField != null && !looksLikeLoginScreen) {
+        val hasUnfilledEarlierEdits = nonPasswordEdits.any { it != passwordField && isNodeEmpty(it) }
+        if (passwordField != null && !looksLikeLoginScreen && !hasUnfilledEarlierEdits) {
             hidePhoneShieldIfActive()
             if (sessionPassword.isEmpty()) {
                 showToast("⚠️ অ্যাপে স্থায়ী পাসওয়ার্ড সেট করুন!")
@@ -579,15 +645,15 @@ class FbLiteAccessibilityService : AccessibilityService() {
             if (emptyPass) {
                 if (now - lastTextFillAtMs >= 480L) {
                     lastTextFillAtMs = now
-                    sessionFilledPassword = setNodeText(passwordField, sessionPassword) || !isNodeEmpty(passwordField)
+                    sessionFilledPassword = setNodeText(passwordField, sessionPassword, isBrowserContext = isViaBrowser) || !isNodeEmpty(passwordField)
                 }
                 return
             }
             sessionFilledPassword = true
-            val nextBtn = findPrimaryActionButton(nodes, NEXT_TEXTS, editFields)
+            val nextBtn = findPrimaryActionButton(nodes, NEXT_TEXTS + SIGNUP_SUBMIT_TEXTS, editFields)
             if (nextBtn != null && canTriggerStage("password_next", 1300L, now)) {
                 markStage("password_next", now)
-                performSmartClick(nextBtn)
+                performSmartClick(nextBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
@@ -608,7 +674,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 val contBtn = findPrimaryActionButton(nodes, NEXT_CONFIRM_TEXTS + CONTINUE_ALLOW_TEXTS, editFields)
                 if (contBtn != null && canTriggerStage("sms_channel_next", 900L, now)) {
                     markStage("sms_channel_next", now)
-                    performSmartClick(contBtn)
+                    performSmartClick(contBtn, isBrowserContext = isViaBrowser)
                     return
                 }
             }
@@ -616,7 +682,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 val altBtn = findMatchingButton(nodes, TRY_ANOTHER_WAY_TEXTS)
                 if (altBtn != null && canTriggerStage("sms_try_another", 900L, now)) {
                     markStage("sms_try_another", now)
-                    performSmartClick(altBtn)
+                    performSmartClick(altBtn, isBrowserContext = isViaBrowser)
                     return
                 }
             }
@@ -634,7 +700,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 val switchSmsBtn = findMatchingButton(nodes, SMS_CHANNEL_KEYWORDS + TRY_ANOTHER_WAY_TEXTS)
                 if (switchSmsBtn != null && canTriggerStage("otp_switch_sms", 950L, now)) {
                     markStage("otp_switch_sms", now)
-                    performSmartClick(switchSmsBtn)
+                    performSmartClick(switchSmsBtn, isBrowserContext = isViaBrowser)
                     return
                 }
             }
@@ -663,7 +729,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                             val digit = pendingOtpCode[i].toString()
                             if (!isFieldFilledWith(codeInputs[i], digit)) {
                                 lastTextFillAtMs = now
-                                setNodeText(codeInputs[i], digit)
+                                setNodeText(codeInputs[i], digit, isBrowserContext = isViaBrowser)
                                 filledAnyBox = true
                             }
                         }
@@ -674,7 +740,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                     if (!isFieldFilledWith(codeInput, pendingOtpCode)) {
                         if (now - lastTextFillAtMs >= 220L) {
                             lastTextFillAtMs = now
-                            setNodeText(codeInput, pendingOtpCode)
+                            setNodeText(codeInput, pendingOtpCode, isBrowserContext = isViaBrowser)
                         }
                         return
                     }
@@ -682,7 +748,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 val nextBtn = findPrimaryActionButton(nodes, NEXT_CONFIRM_TEXTS, editFields)
                 if (nextBtn != null && canTriggerStage("otp_next", 900L, now)) {
                     markStage("otp_next", now)
-                    performSmartClick(nextBtn)
+                    performSmartClick(nextBtn, isBrowserContext = isViaBrowser)
                 }
             }
             return
@@ -714,7 +780,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 val curManual = getEffectiveNodeText(singleField)
                 if (curManual.isNotEmpty() && now - lastTextFillAtMs >= 200L) {
                     lastTextFillAtMs = now
-                    setNodeText(singleField, "")
+                    setNodeText(singleField, "", isBrowserContext = isViaBrowser)
                 }
                 if (singleField.isFocused) {
                     singleField.performAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS)
@@ -738,7 +804,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 if (now - lastTextFillAtMs >= 480L) {
                     lastTextFillAtMs = now
                     val formattedPhone = if (allocatedPhoneNumber.startsWith("+")) allocatedPhoneNumber else "+$allocatedPhoneNumber"
-                    sessionPhoneFilled = setNodeText(singleField, formattedPhone)
+                    sessionPhoneFilled = setNodeText(singleField, formattedPhone, isBrowserContext = isViaBrowser)
                     singleField.performAction(AccessibilityNodeInfo.ACTION_CLEAR_FOCUS)
                 }
                 return
@@ -751,7 +817,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 phoneNextClickedAtMs = now
                 markStage("phone_next", now)
                 hidePhoneShieldIfActive()
-                performSmartClick(nextBtn)
+                performSmartClick(nextBtn, isBrowserContext = isViaBrowser)
                 return
             }
             return
@@ -766,7 +832,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
             if (useMobileBtn != null && canTriggerStage("switch_to_mobile", 1250L, now)) {
                 hidePhoneShieldIfActive()
                 markStage("switch_to_mobile", now)
-                performSmartClick(useMobileBtn)
+                performSmartClick(useMobileBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
@@ -782,28 +848,41 @@ class FbLiteAccessibilityService : AccessibilityService() {
             if (nonPasswordEdits.size >= 2) {
                 val fField = nonPasswordEdits[0]
                 val lField = nonPasswordEdits[1]
-                val needFirst = !isFieldFilledWith(fField, sessionFirstName) && !sessionNameFirstFilled
-                val needLast = !isFieldFilledWith(lField, sessionLastName) && !sessionNameLastFilled
-                if ((needFirst || needLast) && now - lastTextFillAtMs >= 480L) {
+                val needFirst = !isFieldFilledWith(fField, sessionFirstName)
+                val needLast = !isFieldFilledWith(lField, sessionLastName)
+                if ((needFirst || needLast) && now - lastTextFillAtMs >= 460L) {
                     lastTextFillAtMs = now
+                    textFillAttemptCount++
+                    val tapFirst = isViaBrowser && textFillAttemptCount > 1
                     if (needFirst) {
-                        sessionNameFirstFilled = setNodeText(fField, sessionFirstName) || getEffectiveNodeText(fField).isNotEmpty()
+                        val setDirect = setNodeText(fField, sessionFirstName, isBrowserContext = isViaBrowser, forceTapBeforeSet = tapFirst)
+                        sessionNameFirstFilled = setDirect || getEffectiveNodeText(fField).isNotEmpty()
                         filledNow = true
+                        // On browser fallback, paste one field per pulse so clipboard isn't overwritten
+                        if (isViaBrowser && needLast && isNodeEmpty(fField)) {
+                            return
+                        }
                     }
                     if (needLast) {
-                        sessionNameLastFilled = setNodeText(lField, sessionLastName) || getEffectiveNodeText(lField).isNotEmpty()
+                        sessionNameLastFilled = setNodeText(lField, sessionLastName, isBrowserContext = isViaBrowser, forceTapBeforeSet = tapFirst) || getEffectiveNodeText(lField).isNotEmpty()
                         filledNow = true
                     }
+                } else if (!needFirst && !needLast) {
+                    textFillAttemptCount = 0
                 }
             } else {
                 val fullName = "$sessionFirstName $sessionLastName".trim()
                 val singleNameField = nonPasswordEdits[0]
-                if (!isFieldFilledWith(singleNameField, fullName) && !sessionNameFirstFilled) {
-                    if (now - lastTextFillAtMs >= 480L) {
+                if (!isFieldFilledWith(singleNameField, fullName)) {
+                    if (now - lastTextFillAtMs >= 460L) {
                         lastTextFillAtMs = now
-                        sessionNameFirstFilled = setNodeText(singleNameField, fullName) || getEffectiveNodeText(singleNameField).isNotEmpty()
+                        textFillAttemptCount++
+                        val tapFirst = isViaBrowser && textFillAttemptCount > 1
+                        sessionNameFirstFilled = setNodeText(singleNameField, fullName, isBrowserContext = isViaBrowser, forceTapBeforeSet = tapFirst) || getEffectiveNodeText(singleNameField).isNotEmpty()
                         filledNow = true
                     }
+                } else {
+                    textFillAttemptCount = 0
                 }
             }
             if (filledNow) return
@@ -811,7 +890,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
             val nextBtn = findPrimaryActionButton(nodes, NEXT_TEXTS, editFields)
             if (nextBtn != null && canTriggerStage("name_next", 1250L, now)) {
                 markStage("name_next", now)
-                performSmartClick(nextBtn)
+                performSmartClick(nextBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
@@ -845,12 +924,13 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 maleNode ?: radioOptions.getOrNull(1) ?: layoutGenderRows.getOrNull(1)
             }
             val tapTarget = rawTarget?.let { findBestOptionTapTarget(it, nodes) }
+            val alreadyChecked = tapTarget != null && tapTarget.isCheckable && tapTarget.isChecked
 
-            if (sessionGenderSelected && lastStageKey == "gender_next" && now - lastActionAtMs > 2100L) {
+            if (sessionGenderSelected && !alreadyChecked && lastStageKey == "gender_next" && now - lastActionAtMs > 1800L) {
                 sessionGenderSelected = false
             }
 
-            if (tapTarget != null && !sessionGenderSelected && canTriggerStage("gender_pick", 650L, now)) {
+            if (tapTarget != null && !alreadyChecked && !sessionGenderSelected && canTriggerStage("gender_pick", 650L, now)) {
                 sessionGenderSelected = true
                 lastGenderTapAtMs = now
                 lastActionAtMs = now
@@ -859,54 +939,78 @@ class FbLiteAccessibilityService : AccessibilityService() {
                 return
             }
             if (nextBtnForGender != null &&
-                (sessionGenderSelected || tapTarget == null) &&
+                (alreadyChecked || sessionGenderSelected || tapTarget == null) &&
                 now - lastGenderTapAtMs >= 520L &&
                 canTriggerStage("gender_next", 1300L, now)
             ) {
                 markStage("gender_next", now)
-                performSmartClick(nextBtnForGender)
+                performSmartClick(nextBtnForGender, isBrowserContext = isViaBrowser)
                 return
             }
         }
 
-        // 16. Birthday Screen (fallback when no NumberPicker dialog is open yet)
+        // 16. Birthday Screen (fallback when no NumberPicker / DatePicker / Year Dropdown dialog is open yet)
         if (!looksLikeLoginScreen && containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS)) {
-            val normalizedBlob = normalizeUnicodeDigits(allLowerText)
-            val stillShowsYoungYear = Regex("\\b20(1[5-9]|2[0-9]|30)\\b").containsMatchIn(normalizedBlob) ||
-                Regex("\\(\\s*0\\s+[^)]+\\)").containsMatchIn(normalizedBlob) ||
-                Regex("\\b0\\s+years?\\s+old\\b").containsMatchIn(normalizedBlob) ||
-                normalizedBlob.contains("mm/dd") || normalizedBlob.contains("dd/mm") || normalizedBlob.contains("yyyy")
+            val nodeTexts = nodes.mapNotNull { n ->
+                val t = nodeDisplayText(n).trim()
+                if (t.isEmpty()) null else normalizeUnicodeDigits(t.lowercase())
+            }
+            val stillShowsYoungYear = hasYoungBirthdayYearInTexts(nodeTexts)
             if (stillShowsYoungYear) {
                 sessionBirthdayDone = false
             }
 
-            val clickableBirthdayField = nodes.firstOrNull { n ->
+            // Support 3 numeric text boxes (Day / Month / Year) if rendered on web
+            if (editFields.size >= 3 && editFields.any { isNodeEmpty(it) }) {
+                if (now - lastTextFillAtMs >= 420L) {
+                    lastTextFillAtMs = now
+                    setNodeText(editFields[0], "14", isBrowserContext = isViaBrowser)
+                    setNodeText(editFields[1], "5", isBrowserContext = isViaBrowser)
+                    setNodeText(editFields[2], sessionBirthYear.toString(), isBrowserContext = isViaBrowser)
+                }
+                return
+            }
+
+            // Prefer Year <select> / spinner node first on limited.facebook.com / mbasic.facebook.com
+            val yearSelectNode = findBirthdayYearSelectNode(nodes)
+            val placeholderDateSelectNode = if (yearSelectNode == null && !stillShowsYoungYear) {
+                findBirthdayMonthOrDayPlaceholderNode(nodes)
+            } else null
+
+            val clickableBirthdayField = yearSelectNode ?: placeholderDateSelectNode ?: nodes.firstOrNull { n ->
                 if (isEditableField(n)) return@firstOrNull true
                 val r = Rect()
                 n.getBoundsInScreen(r)
                 if (r.width() < 80 || r.height() < 30) return@firstOrNull false
                 val t = normalizeUnicodeDigits(nodeDisplayText(n).lowercase().trim())
-                if (t.isEmpty() || NEXT_TEXTS.any { t == it }) return@firstOrNull false
+                if (t.isEmpty() || t.length > 60 || NEXT_TEXTS.any { t == it }) return@firstOrNull false
+                if (t.contains("©") || t.contains("meta") || t.contains("copyright") || t.contains("facebook")) {
+                    return@firstOrNull false
+                }
                 if (t.startsWith("what's your") || t.startsWith("quel est votre") || t.startsWith("quelle est votre")) {
                     return@firstOrNull false
                 }
+                val isClickableOrField = isNodeOrAncestorClickable(n) ||
+                    n.className?.toString()?.endsWith("Spinner") == true
+                if (!isClickableOrField) return@firstOrNull false
                 Regex("\\b(19[4-9][0-9]|20[0-2][0-9])\\b").containsMatchIn(t) ||
                     t.contains("year old") || t.contains("years old") ||
                     t.contains("mm/dd") || t.contains("dd/mm") || t.contains("yyyy") ||
-                    (n.isClickable && BIRTHDAY_SCREEN_KEYWORDS.any { t.contains(it) })
+                    BIRTHDAY_SCREEN_KEYWORDS.any { t.contains(it) }
             }
-            if (clickableBirthdayField != null && (!sessionBirthdayDone || stillShowsYoungYear) &&
+            if (clickableBirthdayField != null &&
+                (!sessionBirthdayDone || stillShowsYoungYear || yearSelectNode != null || placeholderDateSelectNode != null) &&
                 canTriggerStage("birthday_open", 1100L, now)
             ) {
                 markStage("birthday_open", now)
-                performSmartClick(clickableBirthdayField)
+                performSmartClick(clickableBirthdayField, isBrowserContext = isViaBrowser)
                 return
             }
             val nextBtn = findPrimaryActionButton(nodes, NEXT_TEXTS, editFields)
-            if (nextBtn != null && !stillShowsYoungYear && canTriggerStage("birthday_next", 1250L, now)) {
+            if (nextBtn != null && !stillShowsYoungYear && placeholderDateSelectNode == null && canTriggerStage("birthday_next", 1250L, now)) {
                 sessionBirthdayDone = true
                 markStage("birthday_next", now)
-                performSmartClick(nextBtn)
+                performSmartClick(nextBtn, isBrowserContext = isViaBrowser)
                 return
             }
         }
@@ -970,6 +1074,174 @@ class FbLiteAccessibilityService : AccessibilityService() {
         return digitsOnly.toIntOrNull()?.takeIf { it in 1940..2030 }
     }
 
+    private fun handleCombinedWebSignupFormIfPresent(
+        nodes: List<AccessibilityNodeInfo>,
+        editFields: List<AccessibilityNodeInfo>,
+        nonPasswordEdits: List<AccessibilityNodeInfo>,
+        passwordEdits: List<AccessibilityNodeInfo>,
+        allLowerText: String,
+        femaleNode: AccessibilityNodeInfo?,
+        maleNode: AccessibilityNodeInfo?,
+        isBrowserContext: Boolean,
+        now: Long
+    ): Boolean {
+        val phoneField = nonPasswordEdits.firstOrNull { field ->
+            val hintOrLabel = nodeDisplayText(field).lowercase()
+            isPhoneInputType(field) ||
+                MOBILE_FIELD_HINTS.any { hintOrLabel.contains(it) } ||
+                (nonPasswordEdits.size >= 3 && field == nonPasswordEdits[2] && !isEmailInput(field))
+        }
+        val nameFields = nonPasswordEdits.filter { field ->
+            if (field == phoneField) return@filter false
+            val hint = nodeDisplayText(field).lowercase()
+            !hint.contains("age") && !hint.contains("বয়স") && !hint.contains("বয়স")
+        }
+
+        // 1. First Name / Last Name
+        if (nameFields.size >= 2) {
+            val fField = nameFields[0]
+            val lField = nameFields[1]
+            val needFirst = !isFieldFilledWith(fField, sessionFirstName)
+            val needLast = !isFieldFilledWith(lField, sessionLastName)
+            if (needFirst || needLast) {
+                hidePhoneShieldIfActive()
+                if (now - lastTextFillAtMs >= 460L) {
+                    lastTextFillAtMs = now
+                    if (needFirst) {
+                        sessionNameFirstFilled = setNodeText(fField, sessionFirstName, isBrowserContext = isBrowserContext) || getEffectiveNodeText(fField).isNotEmpty()
+                        if (isBrowserContext && needLast && isNodeEmpty(fField)) return true
+                    }
+                    if (needLast) {
+                        sessionNameLastFilled = setNodeText(lField, sessionLastName, isBrowserContext = isBrowserContext) || getEffectiveNodeText(lField).isNotEmpty()
+                    }
+                }
+                return true
+            }
+        } else if (nameFields.size == 1 && (containsAny(allLowerText, NAME_SCREEN_KEYWORDS) || nameFields[0] != phoneField)) {
+            val fullName = "$sessionFirstName $sessionLastName".trim()
+            if (!isFieldFilledWith(nameFields[0], fullName) && isNodeEmpty(nameFields[0])) {
+                hidePhoneShieldIfActive()
+                if (now - lastTextFillAtMs >= 460L) {
+                    lastTextFillAtMs = now
+                    sessionNameFirstFilled = setNodeText(nameFields[0], fullName, isBrowserContext = isBrowserContext) || getEffectiveNodeText(nameFields[0]).isNotEmpty()
+                }
+                return true
+            }
+        }
+
+        // 2. Mobile Number
+        if (phoneField != null) {
+            val suppressShieldAfterNext = phoneNextClickedAtMs > 0L && (now - phoneNextClickedAtMs) < 5000L
+            if (allocatedPhoneNumber.isEmpty()) {
+                if (!suppressShieldAfterNext) showPhoneShieldForNode(phoneField) else hidePhoneShieldIfActive()
+                if (!isRequestingNumber) requestNumberForAutoLite()
+                return true
+            }
+            val targetDigits = allocatedPhoneNumber.filter { it.isDigit() }
+            val tailMatch = targetDigits.takeLast(minOf(6, targetDigits.length))
+            val currentDigits = getEffectiveNodeText(phoneField).filter { it.isDigit() }
+            if (tailMatch.isEmpty() || !currentDigits.contains(tailMatch)) {
+                sessionPhoneFilled = false
+                if (!suppressShieldAfterNext) showPhoneShieldForNode(phoneField) else hidePhoneShieldIfActive()
+                if (now - lastTextFillAtMs >= 460L) {
+                    lastTextFillAtMs = now
+                    val formattedPhone = if (allocatedPhoneNumber.startsWith("+")) allocatedPhoneNumber else "+$allocatedPhoneNumber"
+                    sessionPhoneFilled = setNodeText(phoneField, formattedPhone, isBrowserContext = isBrowserContext)
+                }
+                return true
+            }
+            sessionPhoneFilled = true
+            hidePhoneShieldIfActive()
+        } else {
+            hidePhoneShieldIfActive()
+        }
+
+        // 3. Birthday (<select> year or placeholder)
+        val yearSelect = findBirthdayYearSelectNode(nodes)
+        val dayMonthSelect = if (yearSelect == null) findBirthdayMonthOrDayPlaceholderNode(nodes) else null
+        val birthdayNodeToOpen = yearSelect ?: dayMonthSelect
+        if (birthdayNodeToOpen != null) {
+            if (canTriggerStage("birthday_open", 1100L, now)) {
+                markStage("birthday_open", now)
+                performSmartClick(birthdayNodeToOpen, isBrowserContext = isBrowserContext)
+            }
+            return true
+        }
+
+        // 4. Gender radios
+        if (femaleNode != null && maleNode != null) {
+            val rawTarget = if (sessionGender == "female") femaleNode else maleNode
+            val tapTarget = findBestOptionTapTarget(rawTarget, nodes)
+            val alreadyChecked = tapTarget.isCheckable && tapTarget.isChecked
+            if (!alreadyChecked && !sessionGenderSelected) {
+                if (canTriggerStage("gender_pick", 650L, now)) {
+                    sessionGenderSelected = true
+                    lastGenderTapAtMs = now
+                    lastActionAtMs = now
+                    lastStageKey = "gender_pick"
+                    performOptionTap(tapTarget)
+                }
+                return true
+            }
+        }
+
+        // 5. Password
+        val passwordField = passwordEdits.firstOrNull()
+        if (passwordField != null && isNodeEmpty(passwordField)) {
+            if (sessionPassword.isEmpty()) {
+                showToast("⚠️ অ্যাপে স্থায়ী পাসওয়ার্ড সেট করুন!")
+                return true
+            }
+            if (now - lastTextFillAtMs >= 460L) {
+                lastTextFillAtMs = now
+                sessionFilledPassword = setNodeText(passwordField, sessionPassword, isBrowserContext = isBrowserContext) || !isNodeEmpty(passwordField)
+            }
+            return true
+        }
+        if (passwordField != null) {
+            sessionFilledPassword = true
+        }
+
+        // 6. All fields & selections satisfied -> Tap Sign Up / Next
+        val submitBtn = findPrimaryActionButton(nodes, SIGNUP_SUBMIT_TEXTS + NEXT_TEXTS, editFields)
+        if (submitBtn != null && canTriggerStage("combined_submit", 1400L, now)) {
+            markStage("combined_submit", now)
+            performSmartClick(submitBtn, isBrowserContext = isBrowserContext)
+            return true
+        }
+        return false
+    }
+
+    private fun findBirthdayYearSelectNode(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        return nodes.firstOrNull { n ->
+            if (isEditableField(n)) return@firstOrNull false
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() < 36 || r.height() < 20) return@firstOrNull false
+            val t = normalizeUnicodeDigits(nodeDisplayText(n).lowercase().trim())
+            if (t.isEmpty() || NEXT_TEXTS.any { t == it } || SIGNUP_SUBMIT_TEXTS.any { t == it }) return@firstOrNull false
+            val isSpinnerLike = n.isClickable ||
+                n.className?.toString()?.endsWith("Spinner") == true ||
+                n.className?.toString()?.endsWith("Button") == true
+            val isYoungYear = Regex("^20(0[7-9]|1[0-9]|2[0-9]|30)$").matches(t) ||
+                ((t.contains("year") || t.contains("সাল")) && Regex("\\b20(0[7-9]|1[0-9]|2[0-9]|30)\\b").containsMatchIn(t))
+            val isPlaceholderYear = t == "year" || t == "yyyy" || t == "সাল" || t == "বছর" || t == "birth year"
+            (isYoungYear || isPlaceholderYear) && (isSpinnerLike || isPlaceholderYear || isYoungYear)
+        }
+    }
+
+    private fun findBirthdayMonthOrDayPlaceholderNode(nodes: List<AccessibilityNodeInfo>): AccessibilityNodeInfo? {
+        return nodes.firstOrNull { n ->
+            if (isEditableField(n)) return@firstOrNull false
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() < 36 || r.height() < 20) return@firstOrNull false
+            val t = normalizeUnicodeDigits(nodeDisplayText(n).lowercase().trim())
+            t == "day" || t == "dd" || t == "দিন" ||
+                t == "month" || t == "mm" || t == "মাস"
+        }
+    }
+
     private fun handleBirthdayPickerIfVisible(
         nodes: List<AccessibilityNodeInfo>,
         editFields: List<AccessibilityNodeInfo>,
@@ -980,7 +1252,59 @@ class FbLiteAccessibilityService : AccessibilityService() {
             val cls = it.className?.toString().orEmpty()
             cls.endsWith("NumberPicker") || cls.contains("WheelPicker", ignoreCase = true)
         }
-        val setButton = findMatchingButton(nodes, SET_OK_TEXTS)
+        val setButton = findMatchingButton(nodes, SET_OK_TEXTS, requireClickableForContains = true)
+            ?: findMatchingButton(nodes, SET_OK_TEXTS)
+
+        // Calendar DatePickerDialog support (used by Via Browser / Chromium WebView <input type="date">)
+        val dm = resources.displayMetrics
+        val yearHeaderNode = nodes.firstOrNull { n ->
+            val resId = n.viewIdResourceName?.lowercase().orEmpty()
+            val cls = n.className?.toString().orEmpty()
+            val t = normalizeUnicodeDigits(nodeDisplayText(n)).trim()
+            val isYearNum = t.toIntOrNull() in 1940..2030
+            (resId.contains("date_picker_header_year") || (resId.contains("year") && cls.endsWith("TextView"))) && isYearNum
+        } ?: nodes.firstOrNull { n ->
+            if (isEditableField(n)) return@firstOrNull false
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.top > dm.heightPixels * 0.48f || r.width() <= 10 || r.height() <= 10) return@firstOrNull false
+            val t = normalizeUnicodeDigits(nodeDisplayText(n)).trim()
+            t.toIntOrNull() in 2007..2030
+        }
+        val isCalendarDatePicker = pickers.isEmpty() && (
+            yearHeaderNode != null ||
+                (setButton != null && nodes.any { n ->
+                    val cls = n.className?.toString().orEmpty()
+                    val resId = n.viewIdResourceName?.lowercase().orEmpty()
+                    cls.endsWith("DatePicker") || cls.endsWith("CalendarView") || cls.endsWith("DayPickerView") ||
+                        resId.contains("date_picker")
+                })
+            )
+        if (isCalendarDatePicker) {
+            val headerYear = yearHeaderNode?.let { parseLocalizedYear(nodeDisplayText(it)) }
+            if (headerYear != null && headerYear > 2006 && yearHeaderNode != null) {
+                if (canTriggerStage("calendar_year_header", 800L, now)) {
+                    markStage("calendar_year_header", now)
+                    performSmartClick(yearHeaderNode)
+                }
+                return true
+            }
+            if (setButton != null && headerYear != null && headerYear <= 2006 && canTriggerStage("picker_set", 950L, now)) {
+                sessionBirthdayDone = true
+                yearEditAttemptCount = 0
+                markStage("picker_set", now)
+                performSmartClick(setButton)
+                return true
+            }
+            if (setButton != null && yearHeaderNode == null && canTriggerStage("picker_set", 950L, now)) {
+                sessionBirthdayDone = true
+                yearEditAttemptCount = 0
+                markStage("picker_set", now)
+                performSmartClick(setButton)
+                return true
+            }
+        }
+
         val hasYearDialog = pickers.isNotEmpty() || (setButton != null && containsAny(allLowerText, BIRTHDAY_SCREEN_KEYWORDS))
         if (!hasYearDialog) {
             yearEditAttemptCount = 0
@@ -1089,6 +1413,210 @@ class FbLiteAccessibilityService : AccessibilityService() {
         return false
     }
 
+    private fun handleYearDropdownPopupIfVisible(
+        nodes: List<AccessibilityNodeInfo>,
+        now: Long
+    ): Boolean {
+        val hasListPopup = nodes.any { n ->
+            val cls = n.className?.toString().orEmpty()
+            cls.contains("ListView") || cls.contains("RecyclerView") || cls.contains("YearPickerView")
+        }
+        val hasWebView = nodes.any { it.className?.toString()?.endsWith("WebView") == true }
+        if (hasWebView && !hasListPopup) return false
+
+        val yearEntries = nodes.mapNotNull { n ->
+            if (isEditableField(n)) return@mapNotNull null
+            val txt = normalizeUnicodeDigits(nodeDisplayText(n)).trim()
+            val year = txt.toIntOrNull()?.takeIf { it in 1940..2030 } ?: return@mapNotNull null
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() <= 10 || r.height() <= 10) return@mapNotNull null
+            year to n
+        }.sortedBy { pair -> Rect().also { pair.second.getBoundsInScreen(it) }.top }
+        if (yearEntries.size < 4) return false
+
+        val exactTarget = yearEntries.firstOrNull { it.first == sessionBirthYear }
+            ?: yearEntries.firstOrNull { it.first in 1990..2004 }
+        if (exactTarget != null && canTriggerStage("year_dropdown_pick", 700L, now)) {
+            sessionBirthdayDone = true
+            markStage("year_dropdown_pick", now)
+            performSmartClick(exactTarget.second)
+            return true
+        }
+
+        val listScrollNode = nodes.firstOrNull { n ->
+            n.isScrollable && (n.className?.toString()?.contains("ListView") == true ||
+                n.className?.toString()?.contains("RecyclerView") == true ||
+                n.className?.toString()?.contains("YearPickerView") == true)
+        } ?: findScrollableAncestor(yearEntries.first().second)
+        if (listScrollNode != null && now - lastBirthdayScrollAtMs >= 340L) {
+            lastBirthdayScrollAtMs = now
+            val isDescending = yearEntries.first().first > yearEntries.last().first
+            val minVisible = yearEntries.minOf { it.first }
+            val maxVisible = yearEntries.maxOf { it.first }
+            val wantSmallerYear = sessionBirthYear < minVisible
+            val wantLargerYear = sessionBirthYear > maxVisible
+            val scrollForward = when {
+                isDescending && wantSmallerYear -> true
+                isDescending && wantLargerYear -> false
+                !isDescending && wantLargerYear -> true
+                !isDescending && wantSmallerYear -> false
+                else -> true
+            }
+            val action = if (scrollForward) {
+                AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+            } else {
+                AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+            }
+            if (!listScrollNode.performAction(action)) {
+                val r = Rect()
+                listScrollNode.getBoundsInScreen(r)
+                if (r.width() > 20 && r.height() > 80) {
+                    val startY = if (scrollForward) (r.bottom - r.height() * 0.2f) else (r.top + r.height() * 0.2f)
+                    val endY = if (scrollForward) (r.top + r.height() * 0.2f) else (r.bottom - r.height() * 0.2f)
+                    dispatchSwipe(r.centerX().toFloat(), startY, r.centerX().toFloat(), endY)
+                }
+            }
+            return true
+        }
+        return false
+    }
+
+    private fun handleMonthOrDayDropdownIfVisible(
+        nodes: List<AccessibilityNodeInfo>,
+        now: Long
+    ): Boolean {
+        val hasListPopup = nodes.any { n ->
+            val cls = n.className?.toString().orEmpty()
+            cls.contains("ListView") || cls.contains("RecyclerView")
+        }
+        if (!hasListPopup) return false
+
+        val monthWords = listOf("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
+        val monthEntries = nodes.filter { n ->
+            val t = nodeDisplayText(n).lowercase().trim()
+            monthWords.any { t == it || t.startsWith(it) } && t.length <= 16
+        }
+        if (monthEntries.size >= 4) {
+            val pick = monthEntries.firstOrNull { nodeDisplayText(it).lowercase().contains("may") }
+                ?: monthEntries.getOrNull(monthEntries.size / 2)
+            if (pick != null && canTriggerStage("month_dropdown_pick", 700L, now)) {
+                markStage("month_dropdown_pick", now)
+                performSmartClick(pick)
+                return true
+            }
+        }
+
+        val dayEntries = nodes.mapNotNull { n ->
+            if (isEditableField(n)) return@mapNotNull null
+            val num = normalizeUnicodeDigits(nodeDisplayText(n)).trim().toIntOrNull()
+            if (num != null && num in 1..31) num to n else null
+        }
+        if (dayEntries.size >= 5) {
+            val pick = dayEntries.firstOrNull { it.first in 10..24 }?.second ?: dayEntries.first().second
+            if (canTriggerStage("day_dropdown_pick", 700L, now)) {
+                markStage("day_dropdown_pick", now)
+                performSmartClick(pick)
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun scopeBrowserNodes(rawNodes: List<AccessibilityNodeInfo>): List<AccessibilityNodeInfo> {
+        if (looksLikeBrowserPickerOrDialog(rawNodes)) {
+            return rawNodes.filterNot { isBrowserChromeNode(it, insideWebView = false) }
+        }
+        val webViews = rawNodes.filter { n ->
+            val cls = n.className?.toString().orEmpty()
+            cls.endsWith("WebView") || cls.contains("WebView", ignoreCase = true)
+        }
+        if (webViews.isNotEmpty()) {
+            val activeWebView = webViews
+                .filter { n ->
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    n.isVisibleToUser && r.width() > 50 && r.height() > 100
+                }
+                .maxByOrNull { n ->
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    r.width().toLong() * r.height().toLong()
+                }
+                ?: webViews.maxByOrNull { n ->
+                    val r = Rect()
+                    n.getBoundsInScreen(r)
+                    r.width().toLong() * r.height().toLong()
+                }
+                ?: webViews.first()
+            val inside = collectAllNodes(activeWebView)
+            // If Chromium hasn't attached accessibility children to this WebView yet, wait instead of touching browser chrome!
+            if (inside.size <= 1) {
+                return emptyList()
+            }
+            return inside.filterNot { isBrowserChromeNode(it, insideWebView = true) }
+        }
+        return rawNodes.filterNot { isBrowserChromeNode(it, insideWebView = false) }
+    }
+
+    private fun isBrowserChromeNode(
+        node: AccessibilityNodeInfo,
+        insideWebView: Boolean = false
+    ): Boolean {
+        val resId = node.viewIdResourceName?.lowercase().orEmpty()
+        val isNativeResId = resId.contains(":id/")
+        if (isNativeResId && BROWSER_CHROME_ID_HINTS.any { resId.contains(it) }) {
+            return true
+        }
+        if (!insideWebView && isEditableField(node)) {
+            if (isNativeResId) return true
+            val txt = nodeDisplayText(node).trim().lowercase()
+            if (txt.startsWith("http://") ||
+                txt.startsWith("https://") ||
+                txt.contains("facebook.com") ||
+                txt.contains("fb.com") ||
+                txt.contains("search or type") ||
+                txt.contains("search or enter") ||
+                txt.contains("type url") ||
+                txt.contains("web address")
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun looksLikeBrowserPickerOrDialog(nodes: List<AccessibilityNodeInfo>): Boolean {
+        val hasPicker = nodes.any {
+            val cls = it.className?.toString().orEmpty()
+            val resId = it.viewIdResourceName?.lowercase().orEmpty()
+            cls.endsWith("NumberPicker") ||
+                cls.contains("WheelPicker", ignoreCase = true) ||
+                cls.endsWith("DatePicker") ||
+                cls.endsWith("CalendarView") ||
+                cls.endsWith("DayPickerView") ||
+                resId.contains("date_picker")
+        }
+        if (hasPicker) return true
+        val yearCount = nodes.count { n ->
+            val txt = normalizeUnicodeDigits(nodeDisplayText(n)).trim()
+            txt.toIntOrNull() in 1940..2030
+        }
+        return yearCount >= 4
+    }
+
+    private fun computeLooksLikeLoginScreen(
+        allLowerText: String,
+        nodes: List<AccessibilityNodeInfo>,
+        nonPasswordEditCount: Int
+    ): Boolean {
+        return shouldTreatAsLoginScreen(
+            allLowerText = allLowerText,
+            hasCreateAccountButton = findMatchingButton(nodes, CREATE_ACCOUNT_TEXTS) != null,
+            nonPasswordEditCount = nonPasswordEditCount
+        )
+    }
+
     private fun commitNumberPickerEditText(
         editableYear: AccessibilityNodeInfo,
         pickers: List<AccessibilityNodeInfo>,
@@ -1118,18 +1646,25 @@ class FbLiteAccessibilityService : AccessibilityService() {
         allLowerText: String,
         now: Long
     ): Boolean {
+        val firstFieldHint = editFields.firstOrNull()?.let { nodeDisplayText(it).lowercase().trim() }.orEmpty()
+        val hasAgeFieldHint = firstFieldHint == "age" ||
+            firstFieldHint.contains("your age") ||
+            firstFieldHint.contains("enter age") ||
+            firstFieldHint.contains("বয়স") ||
+            firstFieldHint.contains("বয়স")
         val isAgePrompt = containsAny(allLowerText, AGE_PROMPT_KEYWORDS) ||
             (editFields.size == 1 && !sessionFilledPassword && !sessionGenderSelected &&
-                sessionNameFirstFilled && !containsAny(allLowerText, MOBILE_SCREEN_KEYWORDS) &&
+                !containsAny(allLowerText, MOBILE_SCREEN_KEYWORDS) &&
+                !containsAny(allLowerText, OTP_SCREEN_KEYWORDS) &&
                 !isPhoneInputType(editFields[0]) &&
-                (isNumberInputType(editFields[0]) && !containsAny(allLowerText, OTP_SCREEN_KEYWORDS)))
+                (hasAgeFieldHint || (sessionNameFirstFilled && isNumberInputType(editFields[0]))))
 
         if (isAgePrompt) {
             val ageField = editFields.firstOrNull()
             if (ageField != null && isNodeEmpty(ageField)) {
                 if (now - lastTextFillAtMs >= 220L) {
                     lastTextFillAtMs = now
-                    setNodeText(ageField, sessionRandomAge.toString())
+                    setNodeText(ageField, sessionRandomAge.toString(), isBrowserContext = true)
                     sessionBirthdayDone = true
                 }
                 return true
@@ -1257,7 +1792,8 @@ class FbLiteAccessibilityService : AccessibilityService() {
         if (!hasProgress) return false
         val hasActionButton = findMatchingButton(
             nodes,
-            NEXT_TEXTS + AGREE_TEXTS + CREATE_ACCOUNT_TEXTS + GET_STARTED_TEXTS + NOT_NOW_TEXTS + SKIP_ONLY_TEXTS
+            NEXT_TEXTS + SIGNUP_SUBMIT_TEXTS + AGREE_TEXTS + CREATE_ACCOUNT_TEXTS + GET_STARTED_TEXTS + NOT_NOW_TEXTS + SKIP_ONLY_TEXTS,
+            requireClickableForContains = true
         ) != null
         return !hasActionButton
     }
@@ -1273,14 +1809,14 @@ class FbLiteAccessibilityService : AccessibilityService() {
     }
 
     private fun collectAllNodes(root: AccessibilityNodeInfo): List<AccessibilityNodeInfo> {
-        val result = ArrayList<AccessibilityNodeInfo>(128)
+        val result = ArrayList<AccessibilityNodeInfo>(192)
         val queue = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
         queue.add(root to 0)
-        while (queue.isNotEmpty() && result.size < 750) {
+        while (queue.isNotEmpty() && result.size < 1200) {
             val (node, depth) = queue.removeFirst()
             // Do NOT skip subtrees if a parent ViewGroup reports !isVisibleToUser (FB / Messenger Bloks wrappers often do!)
             result.add(node)
-            if (depth < 55) {
+            if (depth < 80) {
                 for (i in 0 until node.childCount) {
                     val child = node.getChild(i) ?: continue
                     queue.add(child to depth + 1)
@@ -1386,8 +1922,36 @@ class FbLiteAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun findMatchingButton(nodes: List<AccessibilityNodeInfo>, keywords: List<String>): AccessibilityNodeInfo? {
-        // Exact match first, preferring nodes with non-zero bounds
+    private fun isNodeOrAncestorClickable(node: AccessibilityNodeInfo, maxDepth: Int = 6): Boolean {
+        var cur: AccessibilityNodeInfo? = node
+        var depth = 0
+        while (cur != null && depth < maxDepth) {
+            if (cur.isClickable && cur.isEnabled) return true
+            val cls = cur.className?.toString().orEmpty()
+            if ((cls.endsWith("Button") || cls.endsWith("ImageButton")) && cur.isEnabled) return true
+            cur = cur.parent
+            depth++
+        }
+        return false
+    }
+
+    private fun findMatchingButton(
+        nodes: List<AccessibilityNodeInfo>,
+        keywords: List<String>,
+        requireClickableForContains: Boolean = false,
+        exactOnly: Boolean = false
+    ): AccessibilityNodeInfo? {
+        // 1. Clickable exact match first
+        for (n in nodes) {
+            val txt = nodeDisplayText(n).lowercase().trim()
+            if (txt.isEmpty() || txt.length > 65) continue
+            if (NEGATIVE_KEYWORDS.any { txt.contains(it) }) continue
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() <= 4 || r.height() <= 4) continue
+            if (keywords.any { txt == it } && isNodeOrAncestorClickable(n)) return n
+        }
+        // 2. Non-clickable exact match fallback
         for (n in nodes) {
             val txt = nodeDisplayText(n).lowercase().trim()
             if (txt.isEmpty() || txt.length > 65) continue
@@ -1397,6 +1961,21 @@ class FbLiteAccessibilityService : AccessibilityService() {
             if (r.width() <= 4 || r.height() <= 4) continue
             if (keywords.any { txt == it }) return n
         }
+        if (exactOnly) return null
+
+        // 3. Clickable contains match
+        for (n in nodes) {
+            val txt = nodeDisplayText(n).lowercase().trim()
+            if (txt.isEmpty() || txt.length > 65) continue
+            if (NEGATIVE_KEYWORDS.any { txt.contains(it) }) continue
+            val r = Rect()
+            n.getBoundsInScreen(r)
+            if (r.width() <= 4 || r.height() <= 4) continue
+            if (keywords.any { txt.contains(it) } && isNodeOrAncestorClickable(n)) return n
+        }
+        if (requireClickableForContains) return null
+
+        // 4. Fallback contains match
         for (n in nodes) {
             val txt = nodeDisplayText(n).lowercase().trim()
             if (txt.isEmpty() || txt.length > 65) continue
@@ -1419,6 +1998,8 @@ class FbLiteAccessibilityService : AccessibilityService() {
             Rect().also { f.getBoundsInScreen(it) }.bottom
         } ?: 0
 
+        val minH = (32 * dm.density).toInt().coerceAtLeast(48)
+        val maxH = (110 * dm.density).toInt().coerceAtLeast(260)
         val candidates = nodes.filter { n ->
             if (!n.isEnabled) return@filter false
             val cls = n.className?.toString().orEmpty()
@@ -1427,7 +2008,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
 
             val rect = Rect()
             n.getBoundsInScreen(rect)
-            if (rect.width() < minWidth || rect.height() < 60 || rect.height() > 260) return@filter false
+            if (rect.width() < minWidth || rect.height() < minH || rect.height() > maxH) return@filter false
             if (maxEditBottom > 0 && rect.top < maxEditBottom - 10) return@filter false
             if (rect.top > dm.heightPixels * 0.88f) return@filter false // avoid bottom "Already have an account?" footer
 
@@ -1537,7 +2118,44 @@ class FbLiteAccessibilityService : AccessibilityService() {
         return keywords.any { blob.contains(it) }
     }
 
-    private fun performSmartClick(node: AccessibilityNodeInfo): Boolean {
+    private fun getImeWindowTopOrNull(): Int? {
+        return try {
+            val ime = windows?.firstOrNull { it.type == AccessibilityWindowInfo.TYPE_INPUT_METHOD } ?: return null
+            val r = Rect()
+            ime.getBoundsInScreen(r)
+            if (r.height() > 80) r.top else null
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun performSmartClick(
+        node: AccessibilityNodeInfo,
+        isBrowserContext: Boolean = false
+    ): Boolean {
+        val dm = resources.displayMetrics
+        val imeTop = getImeWindowTopOrNull()
+        val effectiveBottom = imeTop ?: dm.heightPixels
+        val preRect = Rect()
+        node.getBoundsInScreen(preRect)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+            (preRect.bottom <= 0 || preRect.top >= effectiveBottom - 24)
+        ) {
+            node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+        }
+        val rect = Rect()
+        node.getBoundsInScreen(rect)
+        val canGestureTap = rect.width() > 4 && rect.height() > 4 &&
+            rect.centerX() > 0 && rect.centerX() < dm.widthPixels &&
+            rect.centerY() > 0 && rect.centerY() < effectiveBottom - 8
+
+        // In Chromium WebView / Via Browser (React / Bloks on m.facebook.com), ACTION_CLICK often hits a
+        // delegated container or gets ignored by pointer handlers; a direct coordinate tap works reliably.
+        if (isBrowserContext && canGestureTap) {
+            if (dispatchTap(rect.centerX().toFloat(), rect.centerY().toFloat())) {
+                return true
+            }
+        }
         var cur: AccessibilityNodeInfo? = node
         var depth = 0
         while (cur != null && depth < 6) {
@@ -1549,9 +2167,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
             cur = cur.parent
             depth++
         }
-        val rect = Rect()
-        node.getBoundsInScreen(rect)
-        if (rect.width() > 4 && rect.height() > 4 && rect.centerX() > 0 && rect.centerY() > 0) {
+        if (canGestureTap) {
             return dispatchTap(rect.centerX().toFloat(), rect.centerY().toFloat())
         }
         return false
@@ -1584,17 +2200,45 @@ class FbLiteAccessibilityService : AccessibilityService() {
         }
     }
 
-    private fun setNodeText(node: AccessibilityNodeInfo, value: String): Boolean {
-        // Focus first WITHOUT ACTION_CLICK so Bloks doesn't drop ACTION_SET_TEXT while opening soft keyboard
-        node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+    private fun setNodeText(
+        node: AccessibilityNodeInfo,
+        value: String,
+        isBrowserContext: Boolean = false,
+        forceTapBeforeSet: Boolean = false
+    ): Boolean {
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
         }
-        if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            return true
+        if (!forceTapBeforeSet) {
+            // Focus first WITHOUT ACTION_CLICK so soft keyboard doesn't pop up and cover Next/SignUp buttons
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return true
+            }
+        }
+        if (isBrowserContext) {
+            val dm = resources.displayMetrics
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M &&
+                (r.bottom <= 0 || r.top >= dm.heightPixels - 40)
+            ) {
+                node.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_SHOW_ON_SCREEN.id)
+            }
+            if (forceTapBeforeSet && r.width() > 6 && r.height() > 6 &&
+                r.centerX() in 1 until dm.widthPixels && r.centerY() in 1 until dm.heightPixels
+            ) {
+                dispatchTap(r.centerX().toFloat(), r.centerY().toFloat())
+            }
+            node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
+            if (node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
+                return true
+            }
         }
         return try {
             node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            node.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
             val existingLen = node.text?.length ?: 0
             if (existingLen > 0) {
                 node.performAction(
@@ -1639,14 +2283,22 @@ class FbLiteAccessibilityService : AccessibilityService() {
         const val PKG_FB_KATANA = "com.facebook.katana"
         const val PKG_FB_ORCA = "com.facebook.orca"
         const val PKG_FB_MLITE = "com.facebook.mlite"
+        const val PKG_VIA_GP = "mark.via.gp"
+        const val PKG_VIA_BROWSER = "mark.via"
 
         val KNOWN_META_PACKAGES = listOf(PKG_FB_LITE, PKG_FB_KATANA, PKG_FB_ORCA, PKG_FB_MLITE)
+        val VIA_BROWSER_PACKAGES = listOf(PKG_VIA_GP, PKG_VIA_BROWSER)
 
         private val CLONE_OR_FB_PKG_HINTS = listOf(
             "facebook", "katana", "orca", "mlite", "fblite", "fb.lite", "messenger",
             "clone", "dual", "parallel", "multi", "2accounts", "island", "shelter",
             "sandbox", "lbe", "excelliance", "polestar", "ludashi", "applisto", "appcloner",
             "do.multiple", "oasisfeng"
+        )
+
+        private val BROWSER_CHROME_ID_HINTS = listOf(
+            "url", "address", "omnibox", "search_box", "location_bar", "toolbar",
+            "tab_count", "bookmark", "back_btn", "forward_btn", "home_btn", "menu_btn"
         )
 
         private val EXCLUDED_NON_TARGET_HINTS = listOf(
@@ -1659,10 +2311,87 @@ class FbLiteAccessibilityService : AccessibilityService() {
         var lastObservedTargetPackage: String = ""
             private set
 
+        fun isViaBrowserPackage(pkg: String): Boolean {
+            val p = pkg.lowercase()
+            return p == PKG_VIA_GP || p == PKG_VIA_BROWSER || p.startsWith("mark.via.")
+        }
+
+        fun hasYoungBirthdayYearInTexts(lowerNormalizedTexts: List<String>): Boolean {
+            val youngYearRegex = Regex("\\b20(0[7-9]|1[0-9]|2[0-9]|30)\\b")
+            val zeroAgeParenRegex = Regex("\\(\\s*0\\s+[^)]+\\)")
+            val zeroYearsOldRegex = Regex("\\b0\\s+years?\\s+old\\b")
+            for (raw in lowerNormalizedTexts) {
+                val t = raw.trim()
+                if (t.isEmpty() || t.length > 85) continue
+                // Skip copyright footers like "Meta © 2026" or "© Facebook 2026"
+                if (t.contains("©") || t.contains("copyright") || t.startsWith("meta ") || t.contains("meta ©")) {
+                    continue
+                }
+                if (youngYearRegex.containsMatchIn(t) ||
+                    zeroAgeParenRegex.containsMatchIn(t) ||
+                    zeroYearsOldRegex.containsMatchIn(t) ||
+                    t.contains("mm/dd") || t.contains("dd/mm") || t.contains("yyyy")
+                ) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        fun shouldTreatAsLoginScreen(
+            allLowerText: String,
+            hasCreateAccountButton: Boolean,
+            nonPasswordEditCount: Int
+        ): Boolean {
+            val lower = allLowerText.lowercase()
+            val isJoinGetStartedScreen = nonPasswordEditCount == 0 && (
+                JOIN_SCREEN_KEYWORDS.any { lower.contains(it) } ||
+                    GET_STARTED_TEXTS.any { lower.contains(it) }
+                )
+            val hasCombinedLoginFieldHint = lower.contains("mobile number or email") ||
+                lower.contains("phone number or email") ||
+                lower.contains("email or phone") ||
+                lower.contains("মোবাইল নম্বর বা ইমেইল")
+            val hasForgotPassword = lower.contains("forgotten password") ||
+                lower.contains("forgot password") ||
+                lower.contains("পাসওয়ার্ড ভুলে গেছেন") ||
+                lower.contains("lupa kata sandi") ||
+                lower.contains("mot de passe oublié") ||
+                lower.contains("olvidaste tu contraseña")
+            if ((hasForgotPassword || hasCombinedLoginFieldHint) &&
+                nonPasswordEditCount <= 1 &&
+                !isJoinGetStartedScreen &&
+                !NAME_SCREEN_KEYWORDS.any { lower.contains(it) } &&
+                !BIRTHDAY_SCREEN_KEYWORDS.any { lower.contains(it) } &&
+                !GENDER_SCREEN_KEYWORDS.any { lower.contains(it) } &&
+                !OTP_SCREEN_KEYWORDS.any { lower.contains(it) } &&
+                !TERMS_SCREEN_KEYWORDS.any { lower.contains(it) }
+            ) {
+                return true
+            }
+            val hasExplicitSignupScreen = isJoinGetStartedScreen ||
+                NAME_SCREEN_KEYWORDS.any { lower.contains(it) } ||
+                BIRTHDAY_SCREEN_KEYWORDS.any { lower.contains(it) } ||
+                GENDER_SCREEN_KEYWORDS.any { lower.contains(it) } ||
+                (!hasCombinedLoginFieldHint && MOBILE_SCREEN_KEYWORDS.any { lower.contains(it) }) ||
+                (!hasCombinedLoginFieldHint && EMAIL_SCREEN_KEYWORDS.any { lower.contains(it) }) ||
+                OTP_SCREEN_KEYWORDS.any { lower.contains(it) } ||
+                TERMS_SCREEN_KEYWORDS.any { lower.contains(it) } ||
+                lower.contains("create a password") ||
+                lower.contains("পাসওয়ার্ড তৈরি করুন") ||
+                lower.contains("পাসওয়ার্ড তৈরি করুন") ||
+                nonPasswordEditCount >= 2
+            if (hasExplicitSignupScreen) {
+                return false
+            }
+            return LOGIN_EXCLUDE_KEYWORDS.any { lower.contains(it) } || hasCreateAccountButton
+        }
+
         fun isExcludedNonTargetPackage(pkg: String, ownPackage: String = ""): Boolean {
             if (pkg.isEmpty()) return true
             val p = pkg.lowercase()
             if (ownPackage.isNotEmpty() && p == ownPackage.lowercase()) return true
+            if (isViaBrowserPackage(p)) return false
             if (p == "com.android.systemui" || p == "com.android.settings" || p == "com.android.vending") {
                 return true
             }
@@ -1673,6 +2402,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
             if (pkg.isEmpty()) return false
             val p = pkg.lowercase()
             if (isExcludedNonTargetPackage(p)) return false
+            if (isViaBrowserPackage(p)) return true
             if (p in KNOWN_META_PACKAGES || p.startsWith("com.facebook.") || p.startsWith("com.fb.")) {
                 return true
             }
@@ -1682,17 +2412,21 @@ class FbLiteAccessibilityService : AccessibilityService() {
         fun discoverInstalledTargetPackages(context: Context): List<String> {
             val found = LinkedHashSet<String>()
             val pm = context.packageManager
-            for (pkg in KNOWN_META_PACKAGES) {
+            if (lastObservedTargetPackage.isNotEmpty() &&
+                !isExcludedNonTargetPackage(lastObservedTargetPackage, context.packageName)
+            ) {
+                try {
+                    if (pm.getLaunchIntentForPackage(lastObservedTargetPackage) != null) {
+                        found.add(lastObservedTargetPackage)
+                    }
+                } catch (_: Throwable) {}
+            }
+            for (pkg in KNOWN_META_PACKAGES + VIA_BROWSER_PACKAGES) {
                 try {
                     if (pm.getLaunchIntentForPackage(pkg) != null) {
                         found.add(pkg)
                     }
                 } catch (_: Throwable) {}
-            }
-            if (lastObservedTargetPackage.isNotEmpty() &&
-                !isExcludedNonTargetPackage(lastObservedTargetPackage, context.packageName)
-            ) {
-                found.add(lastObservedTargetPackage)
             }
             try {
                 val mainIntent = android.content.Intent(android.content.Intent.ACTION_MAIN).apply {
@@ -1785,7 +2519,7 @@ class FbLiteAccessibilityService : AccessibilityService() {
         )
 
         private val GET_STARTED_TEXTS = listOf(
-            "get started", "শুরু করুন", "शुरू करें", "شروع کریں", "شروع کنید",
+            "get started", "get start", "start", "শুরু করুন", "शुरू करें", "شروع کریں", "شروع کنید",
             "mulai", "bermula", "magsimula", "empezar", "comenzar",
             "démarrer", "commencer", "começar", "los geht", "inizia",
             "başla", "bắt đầu", "เริ่มต้นใช้งาน", "بدء الاستخدام",
@@ -1810,6 +2544,13 @@ class FbLiteAccessibilityService : AccessibilityService() {
         private val NEXT_CONFIRM_TEXTS = NEXT_TEXTS + listOf(
             "confirm", "submit", "নিশ্চিত করুন", "पुष्टि करें", "konfirmasi", "confirmar",
             "confirmer", "bestätigen", "conferma", "onayla", "xác nhận", "ยืนยัน", "تأكيد", "подтвердить"
+        )
+
+        private val SIGNUP_SUBMIT_TEXTS = listOf(
+            "sign up", "create account", "submit", "সাইন আপ", "সাইনআপ", "অ্যাকাউন্ট তৈরি করুন",
+            "साइन अप", "daftar", "registrarte", "s'inscrire", "s’inscrire", "cadastrar", "cadastre-se",
+            "registrieren", "iscriviti", "kaydol", "đăng ký", "สมัคร", "تسجيل", "регистрация",
+            "سائن اپ", "ثبت نام", "登録", "가입", "註冊", "注册"
         )
 
         private val AGREE_TEXTS = listOf(
@@ -1911,8 +2652,8 @@ class FbLiteAccessibilityService : AccessibilityService() {
         )
 
         private val AGE_PROMPT_KEYWORDS = listOf(
-            "enter your age", "how old are you", "use age",
-            "বয়স লিখুন", "বয়স লিখুন", "আপনার বয়স কত", "বয়স ব্যবহার করুন",
+            "enter your age", "how old are you", "use age", "what's your age", "whats your age", "your age", "type your age", "enter age",
+            "বয়স লিখুন", "বয়স লিখুন", "আপনার বয়স কত", "আপনার বয়স কত", "বয়স ব্যবহার করুন", "বয়স ব্যবহার করুন", "আপনার বয়স", "আপনার বয়স",
             "अपनी उम्र दर्ज करें", "masukkan usia", "umur anda",
             "ingresa tu edad", "âge", "quel âge avez-vous", "idade", "alter", "età", "yaş", "tuổi", "อายุ", "عمرك", "возраст"
         )
@@ -2046,9 +2787,15 @@ class FbLiteAccessibilityService : AccessibilityService() {
 
         private val COMMON_FIELD_PLACEHOLDERS = listOf(
             "first name", "last name", "surname", "full name", "mobile number", "phone number",
+            "mobile number or email", "enter mobile number", "new password",
             "enter your first name", "enter your last name", "enter your name",
+            "age", "your age", "enter age", "enter your age", "birthday", "date of birth",
             "password", "email", "প্রথম নাম", "পদবি", "শেষ নাম", "আপনার নাম",
-            "মোবাইল নম্বর", "পাসওয়ার্ড", "পাসওয়ার্ড"
+            "বয়স", "বয়স", "মোবাইল নম্বর", "পাসওয়ার্ড", "পাসওয়ার্ড"
+        )
+
+        private val MOBILE_FIELD_HINTS = listOf(
+            "mobile", "phone", "মোবাইল", "ফোন", "নাম্বার", "নম্বর", "tel"
         )
     }
 }
